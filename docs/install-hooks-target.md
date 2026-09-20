@@ -21,8 +21,10 @@ tcli ga install-hooks --target codex --target cursor --dry-run
   Errors list registered IDs on that platform. No `all`, wildcards, or aliases.
 - Supported IDs come from the patched upstream registry: `amp`, `claude-code`,
   `cline`, `codebuddy`, `codex`, `cursor`, `droid`, `firebender`, `gemini`,
-  `github-copilot`, `jetbrains`, `opencode`, `pi`, `vscode`, `windsurf`, and
-  `visual-studio` on Windows. Native availability checks remain in effect.
+  `github-copilot`, `jetbrains`, `opencode`, `pi`, `vscode`, `windsurf`,
+  `workbuddy` (since wrapper `v1.7.0-tac.v0.3.1`, sharing the CodeBuddy preset
+  with its own `~/.workbuddy/settings.json` installation), and `visual-studio`
+  on Windows. Native availability checks remain in effect.
 - `jetbrains` selects the existing IDE-family installer. There is no new
   `android-studio` target.
 - Native options retain their semantics. In particular, Visual Studio still
