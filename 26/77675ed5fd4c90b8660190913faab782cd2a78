@@ -1,0 +1,14 @@
+docs/install-hooks-target.md
+  h_ecbbcee95ff655 24-27
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "2677675ed5fd4c90b8660190913faab782cd2a78",
+  "prompts": {},
+  "humans": {
+    "h_ecbbcee95ff655": {
+      "author": "LCYCR <lcycr@LCYCRdeMacBook-Pro.local>"
+    }
+  }
+}
