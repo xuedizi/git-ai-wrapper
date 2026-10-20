@@ -36,12 +36,12 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            runner: ubuntu-24.04
+            runner: ubuntu-22.04
             runner_arch: X64
             exe: git-ai
             artifact: git-ai-linux-amd64
           - platform: linux/arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
             runner_arch: ARM64
             exe: git-ai
             artifact: git-ai-linux-arm64
