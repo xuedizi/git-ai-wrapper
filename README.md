@@ -99,18 +99,17 @@ platform:
 | Platform | GitHub-hosted runner | Executable |
 | --- | --- | --- |
 | `linux/amd64` | `ubuntu-22.04` | `git-ai` |
-| `linux/arm64` | `ubuntu-22.04-arm` | `git-ai` |
 | `darwin/amd64` | `macos-15-intel` | `git-ai` |
 | `darwin/arm64` | `macos-15` | `git-ai` |
 | `windows/amd64` | `windows-2025` | `git-ai.exe` |
 | `windows/arm64` | `windows-11-arm` | `git-ai.exe` |
 
 Linux runners compile inside `.github/docker/linux-build.Dockerfile`, based on
-`ubuntu:20.04` (glibc 2.31), for both amd64 and arm64. The runner's Ubuntu
+`ubuntu:20.04` (glibc 2.31), for amd64 only. The runner's Ubuntu
 version is only the Docker host. Each Linux binary must pass `--version` and
 `--help` in fresh Ubuntu 20.04 and 22.04 containers before packaging.
 
-Manual workflow runs upload the six platform archives and the verified release
+Manual workflow runs upload the five platform archives and the verified release
 manifest as Actions artifacts. Set `publish_release: true` to also publish a
 GitHub Release; version-tag pushes continue to publish automatically.
 

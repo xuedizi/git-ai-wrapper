@@ -44,11 +44,6 @@ jobs:
             runner_arch: X64
             exe: git-ai
             artifact: git-ai-linux-amd64
-          - platform: linux/arm64
-            runner: ubuntu-22.04-arm
-            runner_arch: ARM64
-            exe: git-ai
-            artifact: git-ai-linux-arm64
           - platform: darwin/amd64
             runner: macos-15-intel
             runner_arch: X64
@@ -175,7 +170,6 @@ jobs:
           mkdir -p dist/release
           artifacts=(
             git-ai-linux-amd64
-            git-ai-linux-arm64
             git-ai-darwin-amd64
             git-ai-darwin-arm64
             git-ai-windows-amd64

@@ -15,7 +15,6 @@ from typing import Any
 
 EXPECTED = {
     "git-ai-linux-amd64": ("git-ai-linux-amd64.tar.gz", "git-ai"),
-    "git-ai-linux-arm64": ("git-ai-linux-arm64.tar.gz", "git-ai"),
     "git-ai-darwin-amd64": ("git-ai-darwin-amd64.tar.gz", "git-ai"),
     "git-ai-darwin-arm64": ("git-ai-darwin-arm64.tar.gz", "git-ai"),
     "git-ai-windows-amd64": ("git-ai-windows-amd64.tar.gz", "git-ai.exe"),
@@ -269,7 +268,7 @@ def main() -> int:
     try:
         if args.archives_only:
             verify_archives(args.downloads)
-            print("OK: verified six release archive artifacts")
+            print("OK: verified five release archive artifacts")
         else:
             verify_manifest(
                 args.manifest,
