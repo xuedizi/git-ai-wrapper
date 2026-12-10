@@ -1,0 +1,125 @@
+docs/usage-v1/fixtures/invalid-cases.json
+  s_0e483ff71ce6ae::t_5b8ae7a0663f78 199-204
+  s_0e483ff71ce6ae::t_10a10195a5ed6b 1-4,7-10,13-16,19-22,25-28,31-34,37-40,43-46,49-52,55-58,61-64,67-70,73-76,79-82,85-88,91-94,97-100,103-106,109-112,115-118,121-132,135-140,143-148,151-154,157-160,163-166,169-172,175-178,205-206
+  s_0e483ff71ce6ae::t_1e007108d5616d 181-198
+  s_0e483ff71ce6ae::t_e6dc8421fde755 5-6,11-12,17-18,23-24,29-30,35-36,41-42,47-48,53-54,59-60,65-66,71-72,77-78,83-84,89-90,95-96,101-102,107-108,113-114,119-120,133-134,141-142,149-150,155-156,161-162,167-168,173-174,179-180
+docs/usage-v1/observed/mcp-tool-error.jsonl
+  s_0e483ff71ce6ae::t_1cde522e6b2222 1-2
+docs/usage-v1/inputs/codebuddy-session.jsonl
+  s_0e483ff71ce6ae::t_e9c4c7d173258a 1-3
+scripts/usage_contracts.py
+  s_0e483ff71ce6ae::t_e1945e8389f46a 1-64
+docs/usage-v1/schemas/collector_health.schema.json
+  s_0e483ff71ce6ae::t_1e007108d5616d 101-125
+  s_0e483ff71ce6ae::t_bf70788c93c43f 1-100,126-143
+scripts/probe-usage-host.py
+  s_0e483ff71ce6ae::t_c7c8a9015bae5d 118-129
+  s_0e483ff71ce6ae::t_b7968c7c0dd50f 1-117,130-196
+docs/usage-v1/observed/codebuddy-2.132.0.jsonl
+  s_0e483ff71ce6ae::t_ef5aa6e0a7bed0 2-4
+  s_0e483ff71ce6ae::t_bef026070231b9 5
+  s_0e483ff71ce6ae::t_fced1f288ba628 1
+scripts/replay-usage-host.py
+  s_0e483ff71ce6ae::t_ef5aa6e0a7bed0 1-49,52-53,55-75,78-92
+  s_0e483ff71ce6ae::t_5532a78f495819 50-51,54,76-77
+docs/usage-v1/schemas/common.schema.json
+  s_0e483ff71ce6ae::t_8e7a8168bbc818 100,102
+  s_0e483ff71ce6ae::t_bf70788c93c43f 1-8,20-23,25-31,36-47,55-68,70-99,101,103-133
+  s_0e483ff71ce6ae::t_5b8ae7a0663f78 9-19,24,32-35,48-54,69
+docs/usage-v1/schemas/invocation_event.schema.json
+  s_0e483ff71ce6ae::t_8e7a8168bbc818 102-110
+  s_0e483ff71ce6ae::t_1e007108d5616d 301-333,437-445,449-459
+  s_0e483ff71ce6ae::t_bf70788c93c43f 1-101,111-268,271-300,334-436,446-448,460-584
+  s_0e483ff71ce6ae::t_e9c4c7d173258a 269-270
+docs/usage-rollout.md
+  s_0e483ff71ce6ae::t_659980cdf2c543 29
+  s_0e483ff71ce6ae::t_17b6d13b61bb1a 1-28,30-32
+.github/workflows/release.yml
+  s_0e483ff71ce6ae::t_f1a5e1c61dc262 31-33
+  s_0e483ff71ce6ae::t_dff74d68a2a1e0 28-30
+scripts/check-usage-contracts.py
+  s_0e483ff71ce6ae::t_e6dc8421fde755 1-9,11-77
+  s_0e483ff71ce6ae::t_e1945e8389f46a 10
+docs/usage-v1/inputs/workbuddy.jsonl
+  s_0e483ff71ce6ae::t_dff74d68a2a1e0 1-2
+scripts/prepare-enterprise-config.py
+  s_0e483ff71ce6ae::t_659980cdf2c543 92-93
+  s_0e483ff71ce6ae::t_275dccf706802c 20-40,44-45,47-56,62-66,94,124,130,133-134
+docs/usage-v1/fixtures/unverified-capability.json
+  s_0e483ff71ce6ae::t_10a10195a5ed6b 1-15
+scripts/usage_fixture_receiver.py
+  s_0e483ff71ce6ae::t_e1945e8389f46a 1-157
+scripts/test-usage-receiver.py
+  s_0e483ff71ce6ae::t_f1a5e1c61dc262 1-107
+docs/usage-v1/fixtures/health.json
+  s_0e483ff71ce6ae::t_10a10195a5ed6b 1-26
+docs/usage-v1/README.md
+  s_0e483ff71ce6ae::t_dff74d68a2a1e0 1-26,28-36,38-39
+  s_0e483ff71ce6ae::t_e9c4c7d173258a 27,40-50
+  s_0e483ff71ce6ae::t_6d5455bc11b238 37
+scripts/test-patched-git-ai.sh
+  s_0e483ff71ce6ae::t_fced1f288ba628 42
+  s_0e483ff71ce6ae::t_7113f04a733b2d 80-84
+docs/usage-v1/fixtures/mcp-finished.json
+  s_0e483ff71ce6ae::t_10a10195a5ed6b 1-56
+docs/enterprise-event-fields.md
+  s_0e483ff71ce6ae::t_dff74d68a2a1e0 5
+docs/usage-v1/fixtures/skill-started.json
+  s_0e483ff71ce6ae::t_10a10195a5ed6b 1-56
+scripts/test-usage-delivery.py
+  s_0e483ff71ce6ae::t_6ab99205a85894 46-50
+  s_0e483ff71ce6ae::t_5afc3ef5afde37 1-45,51-119
+docs/usage-v1/observed/workbuddy-2.181.0.jsonl
+  s_0e483ff71ce6ae::t_ef5aa6e0a7bed0 2-4
+  s_0e483ff71ce6ae::t_bef026070231b9 5
+  s_0e483ff71ce6ae::t_fced1f288ba628 1
+docs/enterprise-metrics.md
+  s_0e483ff71ce6ae::t_dff74d68a2a1e0 1,7
+  s_0e483ff71ce6ae::t_3041e54146ff85 9
+  s_0e483ff71ce6ae::t_7a9f0325e415c8 8
+  s_0e483ff71ce6ae::t_770769a7dbe264 10
+docs/usage-v1/inputs/workbuddy-session.jsonl
+  s_0e483ff71ce6ae::t_e9c4c7d173258a 1-3
+docs/usage-v1/fixtures/partial-capability.json
+  s_0e483ff71ce6ae::t_10a10195a5ed6b 1-19
+docs/usage-v1/host-coverage.md
+  s_0e483ff71ce6ae::t_dff74d68a2a1e0 1-2,4,6
+  s_0e483ff71ce6ae::t_1cde522e6b2222 14-15
+  s_0e483ff71ce6ae::t_6d5455bc11b238 3,5,7-13,16-17,24-34
+  s_0e483ff71ce6ae::t_5532a78f495819 18-23
+docs/usage-v1/inputs/codebuddy.jsonl
+  s_0e483ff71ce6ae::t_dff74d68a2a1e0 1-3
+docs/usage-v1/fixtures/skill-loaded-unlinked.json
+  s_0e483ff71ce6ae::t_10a10195a5ed6b 1-57
+docs/usage-v1/schemas/collector_capability.schema.json
+  s_0e483ff71ce6ae::t_8e7a8168bbc818 66-74
+  s_0e483ff71ce6ae::t_bf70788c93c43f 1-65,75-142
+README.md
+  s_0e483ff71ce6ae::t_7e197e996be676 17,41-45,67,122
+config/enterprise-metrics.example.json
+  s_0e483ff71ce6ae::t_7d1a120042dfdd 22-38,40-42
+config/enterprise-metrics.release.json
+  s_0e483ff71ce6ae::t_02c8293a649c51 24-40,42-44
+patches/README.md
+  s_0e483ff71ce6ae::t_437903b6da4aaf 54-59
+patches/tool-usage.patch
+  s_0e483ff71ce6ae::t_a13c569f0f7b6b 1-3072
+scripts/prepare_enterprise_config_test.py
+  s_0e483ff71ce6ae::t_3c1d9c1305268d 45-78
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "dde2975be3dfaed93f3e8afcc892fd45aa164d84",
+  "prompts": {},
+  "sessions": {
+    "s_0e483ff71ce6ae": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25eb0-e00e-7e52-8c18-37056d4e3b70",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "LCYCR <lcycr@LCYCRdeMacBook-Pro.local>"
+    }
+  }
+}
