@@ -1,0 +1,25 @@
+README.md
+  s_0e483ff71ce6ae::t_d25873768ea86c 43,64
+patches/README.md
+  s_0e483ff71ce6ae::t_4912e9573b5f57 54-60
+patches/tac-hook-owner.patch
+  s_0e483ff71ce6ae::t_420df2cb3f84b7 1-88
+scripts/test-patched-git-ai.sh
+  s_0e483ff71ce6ae::t_59906bdb276759 41,74
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "7528eb8d3a5c536731927481c0ac0940f761c1b8",
+  "prompts": {},
+  "sessions": {
+    "s_0e483ff71ce6ae": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25eb0-e00e-7e52-8c18-37056d4e3b70",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "LCYCR <lcycr@LCYCRdeMacBook-Pro.local>"
+    }
+  }
+}
