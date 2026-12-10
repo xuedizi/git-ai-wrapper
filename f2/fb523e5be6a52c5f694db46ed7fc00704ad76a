@@ -1,0 +1,21 @@
+AGENTS.md
+  s_0e483ff71ce6ae::t_fb0fb33db4f8fc 1-7
+README.md
+  s_0e483ff71ce6ae::t_996a3d3d082a8c 17-18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "f2fb523e5be6a52c5f694db46ed7fc00704ad76a",
+  "prompts": {},
+  "sessions": {
+    "s_0e483ff71ce6ae": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25eb0-e00e-7e52-8c18-37056d4e3b70",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "LCYCR <lcycr@LCYCRdeMacBook-Pro.local>"
+    }
+  }
+}
