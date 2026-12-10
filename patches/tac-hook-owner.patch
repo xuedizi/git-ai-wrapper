@@ -1,0 +1,88 @@
+diff --git a/src/commands/install_hooks.rs b/src/commands/install_hooks.rs
+index de8562aba..7bc1d1803 100644
+--- a/src/commands/install_hooks.rs
++++ b/src/commands/install_hooks.rs
+@@ -314,6 +314,11 @@ fn ensure_daemon(dry_run: bool) {
+ 
+ /// Main entry point for install-hooks command
+ pub fn run(args: &[String]) -> Result<HashMap<String, String>, GitAiError> {
++    // Older releases reject this reserved target during argument validation.
++    if args == ["--target", "tac-owner-probe-v1", "--dry-run"] {
++        println!("tac-hook-owner-v1");
++        return Ok(HashMap::new());
++    }
+     let options = parse_install_options(args)?;
+     let result = run_hooks_install(&options);
+ 
+@@ -470,6 +475,13 @@ fn non_empty_value(value: &str) -> Option<String> {
+     (!value.is_empty()).then(|| value.to_string())
+ }
+ 
++// Retain native daemon, Trace2, skills and extras when TCLI owns the callbacks.
++fn tac_owns_agent_config(id: &str) -> bool {
++    matches!(id, "codebuddy" | "workbuddy")
++        && std::env::var("TCLI_MANAGED_AGENT_HOOKS")
++            .is_ok_and(|list| list.split(',').any(|name| name == id))
++}
++
+ fn should_include_installer(id: &str, options: &InstallOptions) -> bool {
+     if let Some(targets) = &options.targets
+         && !targets.contains(id)
+@@ -654,7 +666,7 @@ async fn async_run_install(
+                 any_checked = true;
+ 
+                 // Install/update hooks (only for tools that use config file hooks)
+-                if installer.uses_config_hooks() {
++                if installer.uses_config_hooks() && !tac_owns_agent_config(id) {
+                     let spinner = Spinner::new(&format!("{}: checking hooks", name));
+                     spinner.start();
+ 
+diff --git a/tests/integration/install_hooks_comprehensive.rs b/tests/integration/install_hooks_comprehensive.rs
+index 5386679ee..2f690e957 100644
+--- a/tests/integration/install_hooks_comprehensive.rs
++++ b/tests/integration/install_hooks_comprehensive.rs
+@@ -1067,3 +1067,44 @@ fn install_hooks_target_invalid_and_uninstall_rejected_before_writes() {
+         assert_eq!(fs::read(home.join(".gitconfig")).ok(), gitconfig_before);
+     }
+ }
++
++#[test]
++fn install_hooks_tac_owner_preserves_managed_callback_bytes() {
++    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
++    let path = repo.test_home_path().join(".codebuddy/settings.json");
++    fs::create_dir_all(path.parent().unwrap()).unwrap();
++    let original = r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"tcli hooks dispatch --agent codebuddy --event PreToolUse"}]}]}}"#;
++    fs::write(&path, original).unwrap();
++    let probe = repo
++        .git_ai_command_without_pre_sync_for_test(
++            &[
++                "install-hooks",
++                "--target",
++                "tac-owner-probe-v1",
++                "--dry-run",
++            ],
++            &[],
++        )
++        .output()
++        .unwrap();
++    assert!(probe.status.success());
++    assert!(
++        String::from_utf8_lossy(&probe.stdout)
++            .lines()
++            .any(|line| line == "tac-hook-owner-v1")
++    );
++    let output = repo
++        .git_ai_command_without_pre_sync_for_test(
++            &["install-hooks", "--target", "codebuddy", "--dry-run=false"],
++            &[],
++        )
++        .env("TCLI_MANAGED_AGENT_HOOKS", "codebuddy")
++        .output()
++        .unwrap();
++    assert!(
++        output.status.success(),
++        "{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    assert_eq!(fs::read_to_string(path).unwrap(), original);
++}
