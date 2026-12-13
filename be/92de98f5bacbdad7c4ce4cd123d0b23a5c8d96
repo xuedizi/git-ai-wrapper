@@ -1,0 +1,25 @@
+docs/enterprise-metrics.md
+  s_3eb5489ba8b00d::t_908477817de8df 223-237
+patches/enterprise-metrics.patch
+  s_3eb5489ba8b00d::t_7167aa2af9d1e1 250,253,279-280,353-355,569-577,1158,1161,1528-1627,1630,1633,2499-2563,2694,2697,2720-2722,2727-2761,2793-2797,2898
+scripts/prepare-enterprise-config.py
+  s_3eb5489ba8b00d::t_18cac993d36ae5 23,26-28
+scripts/prepare_enterprise_config_test.py
+  s_3eb5489ba8b00d::t_c02609c066f81c 36-43
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "be92de98f5bacbdad7c4ce4cd123d0b23a5c8d96",
+  "prompts": {},
+  "sessions": {
+    "s_3eb5489ba8b00d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a269cb-7e20-7610-9395-547e88f67897",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "LCYCR <lcycr@LCYCRdeMacBook-Pro.local>"
+    }
+  }
+}
