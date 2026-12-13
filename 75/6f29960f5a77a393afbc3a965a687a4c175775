@@ -1,0 +1,31 @@
+docs/metrics-storage-policy.md
+  s_3eb5489ba8b00d::t_3324fbce7299b5 3,5,94-117
+docs/superpowers/plans/2026-12-12-git-ai-metrics-storage.md
+  s_3eb5489ba8b00d::t_3c700c70d7949d 3,31-34,40-43,49-51,57-60,66-69
+patches/metrics-storage.patch
+  s_a53f2ddec132d7::t_eefcb7d6dc5e38 1-12,14,17-18,21-22,45,55,151,162-170,554,557,565-1077
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "756f29960f5a77a393afbc3a965a687a4c175775",
+  "prompts": {},
+  "sessions": {
+    "s_3eb5489ba8b00d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a269cb-7e20-7610-9395-547e88f67897",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "LCYCR <lcycr@LCYCRdeMacBook-Pro.local>"
+    },
+    "s_a53f2ddec132d7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26e5e-bef0-72b1-8d17-5ad5344450cc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "LCYCR <lcycr@LCYCRdeMacBook-Pro.local>"
+    }
+  }
+}
