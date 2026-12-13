@@ -1,0 +1,19 @@
+patches/metrics-storage.patch
+  s_3eb5489ba8b00d::t_eeedc5309e17bc 28-134,136,139-156,310,331-367,413-454,459-540
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "9df4661a2c63f434acef03c1c1024beba3161aa3",
+  "prompts": {},
+  "sessions": {
+    "s_3eb5489ba8b00d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a269cb-7e20-7610-9395-547e88f67897",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "LCYCR <lcycr@LCYCRdeMacBook-Pro.local>"
+    }
+  }
+}
