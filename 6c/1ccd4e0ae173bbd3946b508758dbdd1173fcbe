@@ -1,0 +1,25 @@
+docs/enterprise-metrics.md
+  s_3eb5489ba8b00d::t_359330fd568f0f 221-223
+docs/metrics-storage-policy.md
+  s_3eb5489ba8b00d::t_a2469504849752 19,41,49,100,105-106,109-110,116
+patches/enterprise-metrics.patch
+  s_3eb5489ba8b00d::t_b51756806882e7 661,664,669,682,718-721,793,1164,1167,1458-1459,1637,1640,2466,2512-2517,2548-2553,2582-2598
+patches/metrics-storage.patch
+  s_3eb5489ba8b00d::t_53ccb928e6add7 151,180,323-324,327,332-342,344,360,369,378,387,396,484-496,502,505,567-623,649,652,741,748,757-759,785-791,917-947,958-960,963-964,968-980,990-1023
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "6c1ccd4e0ae173bbd3946b508758dbdd1173fcbe",
+  "prompts": {},
+  "sessions": {
+    "s_3eb5489ba8b00d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a269cb-7e20-7610-9395-547e88f67897",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "LCYCR <lcycr@LCYCRdeMacBook-Pro.local>"
+    }
+  }
+}
