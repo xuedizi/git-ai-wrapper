@@ -1,0 +1,30 @@
+docs/superpowers/plans/2026-12-12-git-ai-metrics-storage.md
+  s_3eb5489ba8b00d::t_5166c7977769c6 1-69
+docs/metrics-storage-policy.md
+  s_3eb5489ba8b00d::t_61075e67a56b90 1-117
+docs/enterprise-metrics.md
+  s_3eb5489ba8b00d::t_5166c7977769c6 135-137
+  s_3eb5489ba8b00d::t_8c70212ba0eb61 212-222
+patches/enterprise-metrics.patch
+  s_3eb5489ba8b00d::t_aa4572d287b8f2 250,253,277-278,647,650,655,667,702-704,747-784,1144,1147,1154,1231-1241,1243-1247,1516,1519,1725-1734,2332-2384,2686,2837,2855,2965,2968
+scripts/prepare-enterprise-config.py
+  s_3eb5489ba8b00d::t_7d510f93504f00 23,25
+scripts/prepare_enterprise_config_test.py
+  s_3eb5489ba8b00d::t_e75d5e08cd0507 31-35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.0",
+  "base_commit_sha": "df5c9df3023e3c3a5f929f87890274e3d0c85505",
+  "prompts": {},
+  "sessions": {
+    "s_3eb5489ba8b00d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a269cb-7e20-7610-9395-547e88f67897",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "LCYCR <lcycr@LCYCRdeMacBook-Pro.local>"
+    }
+  }
+}
