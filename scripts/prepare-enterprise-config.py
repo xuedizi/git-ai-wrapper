@@ -20,8 +20,12 @@ def text(value, maximum):
 def validate(config, version):
     require(isinstance(config, dict), 'configuration must be an object')
     require(set(config) <= {'enabled', 'organization_id', 'identity_secret', 'destinations',
-                           'max_bytes', 'commit_reserved_bytes', 'retention_secs'}, 'unknown configuration field')
+                           'max_bytes', 'commit_reserved_bytes', 'retention_secs', 'filter_missing_identity', 'identity_cleanup'}, 'unknown configuration field')
     require(type(config.get('enabled')) is bool, 'enabled must be a boolean')
+    require(type(config.get('filter_missing_identity', False)) is bool, 'filter_missing_identity must be boolean')
+    mode = config.get('identity_cleanup', 'off')
+    require(mode in ('off', 'preview', 'apply') and
+            (mode != 'apply' or config.get('filter_missing_identity') is True), 'invalid identity cleanup mode')
     if not config['enabled']:
         return
     require(bool(re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+-tac\.v[0-9]+\.[0-9]+\.[0-9]+', version)),

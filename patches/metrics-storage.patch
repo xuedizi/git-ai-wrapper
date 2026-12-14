@@ -1,0 +1,1235 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 2fb80af80..16238a630 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -49,6 +49,7 @@ winreg = "0.55"
+ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Environment", "Win32_UI_WindowsAndMessaging"] }
+ 
+ [features]
++metrics-storage-pilot = []
+ test-support = ["dep:tempfile"]
+ keyring = ["dep:keyring"]
+ 
+diff --git a/src/daemon/telemetry_worker.rs b/src/daemon/telemetry_worker.rs
+index 3872b3079..cd2152ecf 100644
+--- a/src/daemon/telemetry_worker.rs
++++ b/src/daemon/telemetry_worker.rs
+@@ -587,7 +587,25 @@ pub fn spawn_telemetry_worker() -> DaemonTelemetryWorkerHandle {
+     let telemetry_runtime = crate::tokio_runtime::telemetry_runtime();
+ 
+     crate::enterprise_metrics::spawn();
++    #[cfg(any(test, feature = "metrics-storage-pilot"))]
++    crate::metrics::storage::spawn(telemetry_runtime);
+     spawn_metrics_metadata_backfill(telemetry_runtime);
++    // Inserts and ACKs initiate retention. Resume incomplete passes even during idle periods.
++    telemetry_runtime.spawn(async {
++        loop {
++            tokio::time::sleep(Duration::from_secs(3)).await;
++            let _ = tokio::task::spawn_blocking(|| -> Result<(), GitAiError> {
++                let Ok(mut db) = MetricsDatabase::global()?.try_lock() else {
++                    return Ok(());
++                };
++                if db.prune_in_progress()? {
++                    db.prune_old_metrics_if_due()?;
++                }
++                Ok(())
++            })
++            .await;
++        }
++    });
+ 
+     telemetry_runtime.spawn(metrics_persist_loop(metrics_persist_rx));
+     telemetry_runtime.spawn(async move {
+diff --git a/src/metrics/codec.rs b/src/metrics/codec.rs
+new file mode 100644
+index 000000000..4e7cd107d
+--- /dev/null
++++ b/src/metrics/codec.rs
+@@ -0,0 +1,101 @@
++//! Read both legacy TEXT and bounded GAS v1 session frames. Never treat a corrupt
++//! frame as malformed JSON: existing callers would silently skip or ACK it.
++use rusqlite::types::{Type, ValueRef};
++use sha2::{Digest, Sha256};
++
++pub(super) const MAX_RAW: usize = 8 * 1024 * 1024;
++pub(super) const MAGIC: &[u8; 4] = b"GAS\x01";
++
++fn invalid() -> rusqlite::Error {
++    rusqlite::Error::FromSqlConversionFailure(
++        0,
++        Type::Blob,
++        "invalid compressed session event".into(),
++    )
++}
++
++pub(super) fn decode_event(value: ValueRef<'_>) -> rusqlite::Result<String> {
++    let blob = match value {
++        ValueRef::Text(text) => {
++            return std::str::from_utf8(text)
++                .map(str::to_owned)
++                .map_err(|_| invalid());
++        }
++        ValueRef::Blob(data)
++            if data.len() > 32 && data.len() <= MAX_RAW && data.starts_with(MAGIC) =>
++        {
++            data
++        }
++        _ => return Err(invalid()),
++    };
++    let len = u32::from_be_bytes(blob[4..8].try_into().unwrap()) as usize;
++    if len == 0 || len > MAX_RAW {
++        return Err(invalid());
++    }
++    let mut out = vec![0; len + 1];
++    let mut decoder = flate2::Decompress::new(true);
++    let status = decoder
++        .decompress(&blob[32..], &mut out, flate2::FlushDecompress::Finish)
++        .map_err(|_| invalid())?;
++    out.truncate(len);
++    if status != flate2::Status::StreamEnd
++        || decoder.total_in() as usize != blob.len() - 32
++        || decoder.total_out() as usize != len
++        || Sha256::digest(&out)[..24] != blob[8..32]
++    {
++        return Err(invalid());
++    }
++    String::from_utf8(out).map_err(|_| invalid())
++}
++
++#[cfg(test)]
++pub(super) fn fixture(raw: &str) -> Vec<u8> {
++    use sha2::{Digest, Sha256};
++    use std::io::Write;
++    let mut bytes = b"GAS\x01".to_vec();
++    bytes.extend_from_slice(&(raw.len() as u32).to_be_bytes());
++    bytes.extend_from_slice(&Sha256::digest(raw.as_bytes())[..24]);
++    let mut out = flate2::write::ZlibEncoder::new(bytes, flate2::Compression::fast());
++    out.write_all(raw.as_bytes()).unwrap();
++    out.finish().unwrap()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::metrics::db::MetricsDatabase;
++    #[test]
++    fn mixed_history_roundtrips_and_corruption_is_not_skipped() {
++        let (mut db, _dir) = MetricsDatabase::new_temp_for_tests().unwrap();
++        let now = crate::enterprise_metrics::now();
++        let text = format!(r#"{{"e":5,"t":{now},"a":{{}},"v":{{"0":"你好"}}}}"#);
++        let ids = db.insert_events(&[text.clone(), text.clone()]).unwrap();
++        let blob = fixture(&text);
++        let set = |db: &mut MetricsDatabase, v: &[u8]| {
++            db.enterprise_connection()
++                .execute(
++                    "UPDATE metrics SET event_json=?1 WHERE id=?2",
++                    rusqlite::params![v, ids[1]],
++                )
++                .unwrap();
++        };
++        set(&mut db, &blob);
++        assert_eq!(db.get_metric_history(0, None, &[5]).unwrap().len(), 2);
++        for i in [0, 3, 4, 7, 8, 31, 32, blob.len() - 1] {
++            let mut bad = blob.clone();
++            bad[i] ^= 255;
++            set(&mut db, &bad);
++            assert!(db.get_metric_history(0, None, &[5]).is_err());
++            assert!(db.dequeue_pending_batch(2).is_err());
++            assert_eq!(db.status().unwrap().processing, 0);
++        }
++        for end in [0, 20, 32, blob.len() - 1] {
++            set(&mut db, &blob[..end]);
++            assert!(db.get_metric_history(0, None, &[5]).is_err());
++        }
++        set(&mut db, &blob);
++        let batch = db.dequeue_pending_batch(2).unwrap();
++        assert_eq!(batch.len(), 2);
++        assert!(batch.iter().all(|r| r.event_json == text));
++    }
++}
+diff --git a/src/metrics/db.rs b/src/metrics/db.rs
+index f70035c36..40e31f8df 100644
+--- a/src/metrics/db.rs
++++ b/src/metrics/db.rs
+@@ -4,6 +4,7 @@
+ //! still pending upload; delivered rows are retained as the local history.
+ //! Server handles idempotency.
+ 
++use super::codec::decode_event;
+ use crate::error::GitAiError;
+ use crate::metrics::attrs::attr_pos;
+ use crate::metrics::events::{checkpoint_pos, otel_trace_pos, session_event_pos};
+@@ -272,7 +273,7 @@ impl MetricsDatabase {
+     }
+ 
+     /// Get database path: ~/.git-ai/internal/metrics-db
+-    fn database_path() -> Result<PathBuf, GitAiError> {
++    pub(super) fn database_path() -> Result<PathBuf, GitAiError> {
+         // Allow test override via environment variable
+         #[cfg(any(test, feature = "test-support"))]
+         if let Ok(test_path) = std::env::var("GIT_AI_TEST_METRICS_DB_PATH") {
+@@ -645,7 +646,7 @@ impl MetricsDatabase {
+                 records.push(stmt.query_row(params![id], |row| {
+                     Ok(MetricRecord {
+                         id: row.get(0)?,
+-                        event_json: row.get(1)?,
++                        event_json: decode_event(row.get_ref(1)?)?,
+                         attempts: row.get::<_, i64>(2)?.max(0) as u32,
+                         next_retry_at: row.get::<_, i64>(3)?.max(0) as u64,
+                     })
+@@ -917,73 +918,128 @@ impl MetricsDatabase {
+         Ok(())
+     }
+ 
+-    /// Delete metric rows outside the local retention window.
+-    ///
+-    /// Valid rows are pruned by event timestamp, regardless of delivery state. Malformed
+-    /// rows cannot be aged by event timestamp, so delivered malformed rows fall back to
+-    /// `delivered_ts`.
+-    fn prune_old_metrics_if_due(&mut self) -> Result<(), GitAiError> {
+-        let now = std::time::SystemTime::now()
+-            .duration_since(std::time::UNIX_EPOCH)
+-            .unwrap_or_default()
+-            .as_secs();
++    pub(crate) fn prune_in_progress(&self) -> Result<bool, GitAiError> {
++        Ok(self.conn.query_row(
++            "SELECT EXISTS(SELECT 1 FROM schema_metadata WHERE key='metrics_prune_cursor')",
++            [],
++            |r| r.get(0),
++        )?)
++    }
+ 
+-        let last_prune: Option<i64> = self
++    /// Keep a stable upper bound across restarts. Never advance past an uncommitted delete.
++    pub(crate) fn prune_old_metrics_if_due(&mut self) -> Result<(), GitAiError> {
++        let now = current_unix_ts();
++        let last: Option<String> = self
+             .conn
+             .query_row(
+-                "SELECT value FROM schema_metadata WHERE key = 'metrics_last_prune_ts'",
++                "SELECT value FROM schema_metadata WHERE key='metrics_last_prune_ts'",
+                 [],
+-                |row| row.get(0),
++                |r| r.get(0),
+             )
+-            .optional()?
+-            .and_then(|v: String| v.parse().ok());
+-
+-        if let Some(last) = last_prune
+-            && now.saturating_sub(last as u64) < Self::METRICS_PRUNE_INTERVAL_SECS
++            .optional()?;
++        if last
++            .and_then(|s| s.parse::<u64>().ok())
++            .is_some_and(|ts| now.saturating_sub(ts) < Self::METRICS_PRUNE_INTERVAL_SECS)
+         {
+             return Ok(());
+         }
+-
+-        let cutoff = now.saturating_sub(Self::METRICS_RETENTION_SECS);
+-        let rows_to_prune = self.old_metric_row_ids(cutoff)?;
+-        let tx = self.conn.transaction()?;
+-        tx.execute(
+-            "INSERT OR REPLACE INTO schema_metadata (key, value) VALUES ('metrics_last_prune_ts', ?1)",
+-            params![now.to_string()],
+-        )?;
+-        {
+-            let mut stmt = tx.prepare_cached("DELETE FROM metrics WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM enterprise_inbox WHERE source_id=metrics.id AND state='waiting')")?;
+-            for id in rows_to_prune {
+-                stmt.execute(params![id])?;
++        let tx = self
++            .conn
++            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
++        // A second process may have finished a pass while we waited for the writer.
++        let cursor: Option<String> = tx
++            .query_row(
++                "SELECT value FROM schema_metadata WHERE key='metrics_prune_cursor'",
++                [],
++                |r| r.get(0),
++            )
++            .optional()?;
++        let (cutoff, after, high): (u64, i64, i64) = if let Some(json) = cursor {
++            serde_json::from_str(&json)?
++        } else {
++            let last: Option<String> = tx
++                .query_row(
++                    "SELECT value FROM schema_metadata WHERE key='metrics_last_prune_ts'",
++                    [],
++                    |r| r.get(0),
++                )
++                .optional()?;
++            if last
++                .and_then(|s| s.parse::<u64>().ok())
++                .is_some_and(|ts| now.saturating_sub(ts) < Self::METRICS_PRUNE_INTERVAL_SECS)
++            {
++                return Ok(());
+             }
++            (
++                now.saturating_sub(Self::METRICS_RETENTION_SECS),
++                0,
++                tx.query_row("SELECT COALESCE(MAX(id),0) FROM metrics", [], |r| r.get(0))?,
++            )
++        };
++        let next = Self::prune_batch(&tx, cutoff, after, high)?;
++        if let Some(id) = next {
++            tx.execute(
++                "INSERT OR REPLACE INTO schema_metadata VALUES('metrics_prune_cursor',?1)",
++                [serde_json::to_string(&(cutoff, id, high))?],
++            )?;
++        } else {
++            tx.execute(
++                "DELETE FROM schema_metadata WHERE key='metrics_prune_cursor'",
++                [],
++            )?;
++            tx.execute(
++                "INSERT OR REPLACE INTO schema_metadata VALUES('metrics_last_prune_ts',?1)",
++                [now.to_string()],
++            )?;
+         }
+         tx.commit()?;
+-
+         Ok(())
+     }
+ 
+-    fn old_metric_row_ids(&self, cutoff: u64) -> Result<Vec<i64>, GitAiError> {
+-        let mut stmt = self.conn.prepare(
+-            "SELECT id, event_json, event_ts, delivered_ts FROM metrics ORDER BY id ASC",
+-        )?;
+-        let rows = stmt.query_map([], |row| {
+-            Ok((
+-                row.get::<_, i64>(0)?,
+-                row.get::<_, String>(1)?,
+-                row.get::<_, Option<i64>>(2)?,
+-                row.get::<_, Option<i64>>(3)?,
+-            ))
+-        })?;
+-
+-        let mut ids = Vec::new();
+-        for row in rows {
+-            let (id, event_json, event_ts, delivered_ts) = row?;
+-            if metric_row_is_older_than_cutoff(&event_json, event_ts, delivered_ts, cutoff) {
+-                ids.push(id);
++    fn prune_batch(
++        tx: &rusqlite::Transaction<'_>,
++        cutoff: u64,
++        after: i64,
++        high: i64,
++    ) -> Result<Option<i64>, GitAiError> {
++        let mut remove = Vec::new();
++        let mut last = after;
++        let mut scanned = 0;
++        {
++            let mut stmt = tx.prepare(
++                "SELECT id,event_ts,delivered_ts,
++                      CASE WHEN event_ts IS NULL OR event_ts<0
++                        OR (event_ts<?3 AND typeof(event_json)='blob') THEN event_json END
++                  FROM metrics WHERE id>?1 AND id<=?2 ORDER BY id LIMIT 500",
++            )?;
++            let mut rows = stmt.query(params![after, high, cutoff])?;
++            while let Some(row) = rows.next()? {
++                last = row.get(0)?;
++                scanned += 1;
++                let ts: Option<i64> = row.get(1)?;
++                let raw = row.get_ref(3)?;
++                let decoded = match raw {
++                    rusqlite::types::ValueRef::Null => String::new(),
++                    rusqlite::types::ValueRef::Blob(_) => match decode_event(raw) {
++                        Ok(text) => text,
++                        Err(_) => {
++                            eprintln!("Git AI retained unreadable session frame at row {last}");
++                            continue;
++                        }
++                    },
++                    _ => decode_event(raw)?,
++                };
++                let old = metric_row_is_older_than_cutoff(&decoded, ts, row.get(2)?, cutoff);
++                if old {
++                    remove.push(last);
++                }
+             }
+         }
+-
+-        Ok(ids)
++        let mut delete=tx.prepare_cached("DELETE FROM metrics WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM enterprise_inbox WHERE source_id=metrics.id AND state='waiting')")?;
++        for id in remove {
++            delete.execute([id])?;
++        }
++        Ok((scanned == 500 && last < high).then_some(last))
+     }
+ 
+     /// Get count of pending metrics.
+@@ -1012,7 +1068,7 @@ impl MetricsDatabase {
+             .prepare("SELECT event_json, event_ts, event_kind FROM metrics WHERE event_ts IS NULL OR event_ts >= ?1 ORDER BY id ASC")?;
+         let rows = stmt.query_map(params![since_ts as i64], |row| {
+             Ok((
+-                row.get::<_, String>(0)?,
++                decode_event(row.get_ref(0)?)?,
+                 row.get::<_, Option<i64>>(1)?,
+                 row.get::<_, Option<i64>>(2)?,
+             ))
+@@ -1106,7 +1162,7 @@ impl MetricsDatabase {
+             |row| {
+                 Ok((
+                     row.get::<_, i64>(0)?,
+-                    row.get::<_, String>(1)?,
++                    decode_event(row.get_ref(1)?)?,
+                     row.get::<_, i64>(2)?,
+                     row.get::<_, String>(3)?,
+                     row.get::<_, Option<String>>(4)?,
+@@ -1208,7 +1264,7 @@ impl MetricsDatabase {
+         let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
+             Ok((
+                 row.get::<_, i64>(0)?,
+-                row.get::<_, String>(1)?,
++                decode_event(row.get_ref(1)?)?,
+                 row.get::<_, i64>(2)?,
+                 row.get::<_, String>(3)?,
+                 row.get::<_, Option<String>>(4)?,
+@@ -1334,7 +1390,7 @@ impl MetricsDatabase {
+                  LIMIT ?2",
+             )?;
+             let mapped = stmt.query_map(params![after_id, limit as i64], |row| {
+-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
++                Ok((row.get::<_, i64>(0)?, decode_event(row.get_ref(1)?)?))
+             })?;
+             mapped.collect::<Result<Vec<_>, _>>()?
+         };
+@@ -1605,6 +1661,104 @@ mod tests {
+     use rusqlite::StatementStatus;
+     use tempfile::TempDir;
+ 
++    #[test]
++    fn prune_resumes_bounded_snapshot_after_restart() {
++        let (mut db, dir) = create_test_db();
++        db.conn.execute_batch("WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id<501)
++            INSERT INTO metrics(event_json,event_ts) SELECT 'broken',1 FROM ids;
++            INSERT INTO metrics(event_json,event_ts,delivered_ts) VALUES
++              ('broken',NULL,NULL),('broken',NULL,1),('{ \"t\":1 }',NULL,NULL);
++            CREATE TRIGGER fail BEFORE DELETE ON metrics WHEN old.id=2 BEGIN SELECT RAISE(ABORT,'interrupt'); END;").unwrap();
++        assert!(db.prune_old_metrics_if_due().is_err());
++        assert_eq!(db.count().unwrap(), 503);
++        db.conn.execute_batch("DROP TRIGGER fail;").unwrap();
++        db.prune_old_metrics_if_due().unwrap();
++        assert_eq!(db.count().unwrap(), 3);
++        assert!(db.prune_in_progress().unwrap());
++        drop(db);
++        let mut db = MetricsDatabase::open_at_path(&dir.path().join("test-metrics.db")).unwrap();
++        db.conn
++            .execute(
++                "INSERT INTO metrics(event_json,event_ts) VALUES('late',1)",
++                [],
++            )
++            .unwrap();
++        db.prune_old_metrics_if_due().unwrap();
++        assert!(!db.prune_in_progress().unwrap());
++        assert_eq!(db.count().unwrap(), 2);
++        assert_eq!(
++            db.conn
++                .query_row(
++                    "SELECT group_concat(id) FROM (SELECT id FROM metrics ORDER BY id)",
++                    [],
++                    |r| r.get::<_, String>(0)
++                )
++                .unwrap(),
++            "502,505"
++        );
++        assert!(!metric_row_is_older_than_cutoff(
++            "bad",
++            Some(123),
++            Some(1),
++            123
++        ));
++    }
++
++    #[test]
++    fn codec_keeps_recovery_order_backfill_and_reingestion() {
++        let (mut db, _dir) = create_test_db();
++        let ts = days_ago(10);
++        let text = session_event_json(ts, "s", "ext", "codex", Some("https://example.test/repo"));
++        let ids = db
++            .insert_events_with_delivered_ts(&[text.clone(), text.clone()], Some(unix_now()))
++            .unwrap();
++        db.conn
++            .execute(
++                "UPDATE metrics SET event_json=?1,event_ts=NULL,event_kind=NULL WHERE id=?2",
++                params![super::super::codec::fixture(&text), ids[0]],
++            )
++            .unwrap();
++        assert_eq!(db.backfill_event_metadata_batch(100).unwrap().updated, 1);
++        let near = db
++            .session_event_candidates_near_timestamps(&[ts as u128 * 1_000_000_000], 0)
++            .unwrap();
++        assert_eq!(near.iter().map(|e| e.row_id).collect::<Vec<_>>(), ids);
++        let latest = db
++            .latest_session_event_candidates_for_tools(&["codex"])
++            .unwrap();
++        assert_eq!(latest[1].row_id, ids[0]);
++        assert_eq!(latest[1].model.as_deref(), Some("gpt-5"));
++        assert_eq!(db.reingest_metrics(None, None).unwrap(), 2);
++        assert_eq!(db.dequeue_pending_batch(2).unwrap()[1].event_json, text);
++    }
++
++    #[test]
++    fn codec_retention_falls_back_to_decoded_timestamp() {
++        let (mut db, _dir) = create_test_db();
++        let raw = session_event_json(1, "s", "ext", "codex", None);
++        db.conn
++            .execute(
++                "INSERT INTO metrics(event_json) VALUES(?1)",
++                [super::super::codec::fixture(&raw)],
++            )
++            .unwrap();
++        db.prune_old_metrics_if_due().unwrap();
++        assert_eq!(db.count().unwrap(), 0);
++    }
++
++    #[test]
++    fn storage_guard_retention_preserves_bad_frame_with_cached_timestamp() {
++        let (mut db, _dir) = create_test_db();
++        db.conn
++            .execute(
++                "INSERT INTO metrics(event_json,event_ts,event_kind) VALUES(zeroblob(64),1,5)",
++                [],
++            )
++            .unwrap();
++        db.prune_old_metrics_if_due().unwrap();
++        assert_eq!(db.count().unwrap(), 1);
++    }
++
+     fn create_test_db() -> (MetricsDatabase, TempDir) {
+         let temp_dir = TempDir::new().unwrap();
+         let db_path = temp_dir.path().join("test-metrics.db");
+diff --git a/src/metrics/local_stats.rs b/src/metrics/local_stats.rs
+index 0866be540..1a1898f11 100644
+--- a/src/metrics/local_stats.rs
++++ b/src/metrics/local_stats.rs
+@@ -1248,6 +1248,122 @@ mod tests {
+     use crate::metrics::pos_encoded::{PosEncoded, sparse_get_string};
+     use serde_json::json;
+ 
++    #[test]
++    fn storage_codec_preserves_session_token_and_commit_aggregates() {
++        let now = now_ts();
++        let repo = "github.com/acme/project";
++        let ts = now - 10 * 86400;
++        let (mut db, _dir) = MetricsDatabase::new_temp_for_tests().unwrap();
++        let records = [
++            claude_session(ts, Some(repo), "first"),
++            claude_session(ts + 300, Some(repo), "first"),
++            checkpoint(ts + 301, repo, 12),
++            checkpoint(ts + 301, repo, 12),
++            committed(ts + 350, repo, 10, 2, 12),
++            claude_session(now - 60, Some("other"), "second"),
++        ];
++        let texts = records
++            .iter()
++            .map(|r| serde_json::to_string(&r.event).unwrap())
++            .collect::<Vec<_>>();
++        let ids = db.insert_events(&texts).unwrap();
++        let snapshot = |db: &MetricsDatabase| {
++            let mut result = Vec::new();
++            for since in [
++                now - 86400,
++                now - 7 * 86400,
++                now - 30 * 86400,
++                now - 365 * 86400,
++                0,
++            ] {
++                for filter in [None, Some(repo)] {
++                    let records = db
++                        .get_metric_history(since, filter, USAGE_EVENT_IDS)
++                        .unwrap();
++                    let refs = records.iter().collect::<Vec<_>>();
++                    let stats = compute_activity_from_records(
++                        &refs,
++                        since,
++                        "fixture".into(),
++                        BucketGranularity::Daily,
++                    )
++                    .unwrap();
++                    result.push(serde_json::to_value(stats).unwrap());
++                }
++            }
++            result
++        };
++        let before = snapshot(&db);
++        assert_eq!(before.last().unwrap()["tokens"]["input"], 100);
++        assert_eq!(before.last().unwrap()["checkpoints"]["ai_lines_added"], 24);
++        for i in 0..2 {
++            db.enterprise_connection()
++                .execute(
++                    "UPDATE metrics SET event_json=?1 WHERE id=?2",
++                    rusqlite::params![super::super::codec::fixture(&texts[i]), ids[i]],
++                )
++                .unwrap();
++        }
++        assert_eq!(before, snapshot(&db));
++    }
++
++    #[test]
++    fn codec_codex_cumulative_totals_cross_local_midnight() {
++        let day = Local::now().date_naive() - chrono::Duration::days(12);
++        let midnight = day
++            .and_hms_opt(0, 0, 0)
++            .unwrap()
++            .and_local_timezone(Local)
++            .earliest()
++            .unwrap()
++            .timestamp() as u32;
++        let session = |ts, n| {
++            let values = SessionEventValues::new(json!({"payload":{"info":{"total_token_usage":{
++                "input_tokens":n,"cached_input_tokens":n/4,"output_tokens":n/2
++            }}}}));
++            serde_json::to_string(&MetricEvent::with_timestamp(
++                ts,
++                &values,
++                attrs(Some("example.test/project"), "codex", Some("same-session")),
++            ))
++            .unwrap()
++        };
++        let texts = [session(midnight - 1, 100), session(midnight + 1, 200)];
++        let (mut db, _dir) = MetricsDatabase::new_temp_for_tests().unwrap();
++        let ids = db.insert_events(&texts).unwrap();
++        let snapshot = |db: &MetricsDatabase| {
++            [midnight - 2, midnight, midnight + 2].map(|start| {
++                let records = db.get_metric_history(start, None, USAGE_EVENT_IDS).unwrap();
++                let refs = records.iter().collect::<Vec<_>>();
++                let stats = compute_activity_from_records(
++                    &refs,
++                    start,
++                    "fixed".into(),
++                    BucketGranularity::Daily,
++                )
++                .unwrap();
++                (
++                    stats.tokens.input,
++                    stats.tokens.cache_read,
++                    stats.tokens.output,
++                    stats.sessions.total,
++                    stats.summary.longest_session_secs,
++                )
++            })
++        };
++        let expected = [(150, 50, 100, 1, 2), (150, 50, 100, 1, 0), (0, 0, 0, 0, 0)];
++        assert_eq!(snapshot(&db), expected);
++        for i in 0..2 {
++            db.enterprise_connection()
++                .execute(
++                    "UPDATE metrics SET event_json=?1 WHERE id=?2",
++                    rusqlite::params![super::super::codec::fixture(&texts[i]), ids[i]],
++                )
++                .unwrap();
++            assert_eq!(snapshot(&db), expected);
++        }
++    }
++
+     fn now_ts() -> u32 {
+         std::time::SystemTime::now()
+             .duration_since(std::time::UNIX_EPOCH)
+diff --git a/src/metrics/mod.rs b/src/metrics/mod.rs
+index 685b7d1ae..c211f60ff 100644
+--- a/src/metrics/mod.rs
++++ b/src/metrics/mod.rs
+@@ -6,11 +6,14 @@
+ //! All public types are re-exported for external use (e.g., ingestion server).
+ 
+ pub mod attrs;
++mod codec;
+ pub mod db;
+ pub mod events;
+ pub mod local_stats;
+ pub mod model_pricing;
+ pub mod pos_encoded;
++#[cfg(any(test, feature = "metrics-storage-pilot"))]
++pub(crate) mod storage;
+ pub mod types;
+ 
+ // Re-export all public types for external crates
+diff --git a/src/metrics/storage.rs b/src/metrics/storage.rs
+new file mode 100644
+index 000000000..919aa0fd2
+--- /dev/null
++++ b/src/metrics/storage.rs
+@@ -0,0 +1,583 @@
++//! Offline-compatible session migration. Production packages only contain the reader.
++//! The pilot requires both an explicit build feature and a runtime direction.
++use super::codec::{MAX_RAW, decode_event};
++use crate::error::GitAiError;
++use rusqlite::{
++    Connection, TransactionBehavior, params,
++    types::{Value, ValueRef},
++};
++use sha2::{Digest, Sha256};
++use std::{io::Write, path::Path, time::Duration};
++
++#[derive(Clone, Copy, PartialEq)]
++enum Direction {
++    Compress,
++    Restore,
++}
++
++struct Change {
++    id: i64,
++    ts: Option<i64>,
++    original: Value,
++    replacement: Value,
++}
++#[derive(Default)]
++struct Pending {
++    after: i64,
++    changes: Vec<Change>,
++}
++struct Progress {
++    after: i64,
++    changed: usize,
++}
++
++fn worthwhile(raw: usize, encoded: usize) -> bool {
++    encoded * 5 <= raw * 4
++}
++
++fn encode_if_smaller(raw: &[u8]) -> Result<Option<Vec<u8>>, GitAiError> {
++    if !(4096..=MAX_RAW).contains(&raw.len()) {
++        return Ok(None);
++    }
++    let mut bytes = super::codec::MAGIC.to_vec();
++    bytes.extend_from_slice(&(raw.len() as u32).to_be_bytes());
++    bytes.extend_from_slice(&Sha256::digest(raw)[..24]);
++    let mut encoder = flate2::write::ZlibEncoder::new(bytes, flate2::Compression::fast());
++    encoder.write_all(raw)?;
++    let result = encoder.finish()?;
++    if !worthwhile(raw.len(), result.len()) {
++        return Ok(None);
++    }
++    if decode_event(ValueRef::Blob(&result))?.as_bytes() != raw {
++        return Err(GitAiError::Generic("session roundtrip failed".into()));
++    }
++    Ok(Some(result))
++}
++
++fn prepare(
++    conn: &Connection,
++    mode: Direction,
++    now: u64,
++    after: i64,
++) -> Result<Pending, GitAiError> {
++    // Scan at most 100 source IDs, even if none are eligible. The reader is
++    // dropped before CPU work so a slow compressor cannot pin the WAL.
++    let mut pending = Pending {
++        after,
++        ..Default::default()
++    };
++    let mut input = Vec::new();
++    {
++        let mut stmt = conn.prepare(
++            "SELECT id,event_ts,event_kind,processing_started_at,
++            CASE WHEN typeof(event_json)='blob' OR (event_kind=5 AND event_ts<?2)
++            THEN event_json END FROM metrics WHERE id>?1 ORDER BY id LIMIT 100",
++        )?;
++        let cutoff = now.saturating_sub(7 * 86400);
++        let mut rows = stmt.query(params![after, cutoff])?;
++        let mut total = 0usize;
++        while let Some(row) = rows.next()? {
++            let id = row.get(0)?;
++            let ts: Option<i64> = row.get(1)?;
++            let raw = row.get_ref(4)?;
++            let size = match (mode, raw) {
++                (Direction::Compress, ValueRef::Text(s))
++                    if (4096..=MAX_RAW).contains(&s.len()) && ts.is_some_and(|t| t >= 0) =>
++                {
++                    s.len()
++                }
++                (_, ValueRef::Blob(b)) if b.len() >= 8 => {
++                    let n = u32::from_be_bytes(b[4..8].try_into().unwrap()) as usize;
++                    if n == 0 || n > MAX_RAW || b.len() > MAX_RAW {
++                        return Err(GitAiError::Generic("oversized session frame".into()));
++                    }
++                    n
++                }
++                (_, ValueRef::Blob(_)) => {
++                    return Err(GitAiError::Generic("short session frame".into()));
++                }
++                _ => 0,
++            };
++            if total + size > MAX_RAW {
++                break;
++            }
++            pending.after = id;
++            if size == 0
++                || (matches!(raw, ValueRef::Text(_)) && row.get::<_, Option<i64>>(3)?.is_some())
++            {
++                continue;
++            }
++            total += size;
++            let original = match raw {
++                ValueRef::Text(s) => Value::Text(std::str::from_utf8(s)?.to_owned()),
++                ValueRef::Blob(b) => Value::Blob(b.to_vec()),
++                _ => continue,
++            };
++            input.push((id, ts, original));
++        }
++    }
++    for (id, ts, original) in input {
++        let replacement = match &original {
++            Value::Text(raw) => {
++                let Ok(event) = serde_json::from_str::<crate::metrics::MetricEvent>(raw) else {
++                    continue;
++                };
++                if event.event_id != 5 || Some(event.timestamp as i64) != ts {
++                    continue;
++                }
++                let Some(encoded) = encode_if_smaller(raw.as_bytes())? else {
++                    continue;
++                };
++                Value::Blob(encoded)
++            }
++            Value::Blob(blob) => {
++                let decoded = decode_event(ValueRef::Blob(blob))?;
++                if mode == Direction::Compress {
++                    continue;
++                }
++                Value::Text(decoded)
++            }
++            _ => continue,
++        };
++        pending.changes.push(Change {
++            id,
++            ts,
++            original,
++            replacement,
++        });
++    }
++    Ok(pending)
++}
++
++fn commit(c: &mut Connection, pending: Pending) -> Result<Progress, GitAiError> {
++    let mut changed = 0;
++    if !pending.changes.is_empty() {
++        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
++        {
++            let mut update = tx.prepare(
++                "UPDATE metrics SET event_json=?1
++                WHERE id=?2 AND event_json=?3 AND event_ts IS ?4 AND processing_started_at IS NULL
++                AND (typeof(event_json)='blob' OR (event_kind=5 AND NOT EXISTS
++                    (SELECT 1 FROM enterprise_inbox WHERE source_id=metrics.id)))",
++            )?;
++            for item in pending.changes {
++                changed +=
++                    update.execute(params![item.replacement, item.id, item.original, item.ts])?;
++            }
++        }
++        tx.commit()?;
++    }
++    Ok(Progress {
++        after: pending.after,
++        changed,
++    })
++}
++
++fn batch(
++    c: &mut Connection,
++    mode: Direction,
++    now: u64,
++    after: i64,
++) -> Result<Progress, GitAiError> {
++    let pending = prepare(c, mode, now, after)?;
++    commit(c, pending)
++}
++
++fn has_headroom(available: u64, wal: u64) -> bool {
++    available >= 512 * 1024 * 1024 && wal < 128 * 1024 * 1024
++}
++
++#[cfg(unix)]
++fn free_space(path: &Path) -> Option<u64> {
++    use std::os::unix::ffi::OsStrExt;
++    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
++    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
++    // SAFETY: path is NUL-terminated and stat is read only after success.
++    let stat = unsafe {
++        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
++            return None;
++        }
++        stat.assume_init()
++    };
++    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
++}
++#[cfg(not(unix))]
++fn free_space(_: &Path) -> Option<u64> {
++    None
++}
++
++#[cfg(test)]
++fn run_all(c: &mut Connection, mode: Direction, now: u64) -> Result<(), GitAiError> {
++    let mut cursor = 0;
++    loop {
++        let progress = batch(c, mode, now, cursor)?;
++        if progress.after == cursor {
++            return Ok(());
++        }
++        cursor = progress.after;
++    }
++}
++
++/// Each pass uses a separate connection. Never hold the global metrics mutex
++/// during compression, and never create a database from the maintenance path.
++fn step(path: &Path, mode: Direction, now: u64, after: i64) -> Result<Progress, GitAiError> {
++    let mut wal = path.as_os_str().to_owned();
++    wal.push("-wal");
++    let bytes = match std::fs::metadata(wal) {
++        Ok(m) => m.len(),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
++        Err(e) => return Err(e.into()),
++    };
++    if !has_headroom(free_space(path).unwrap_or(0), bytes) {
++        return Err(GitAiError::Generic(
++            "session migration paused: disk or WAL limit".into(),
++        ));
++    }
++    let mut c = crate::sqlite::open_with_flags_and_memory_limits(
++        path,
++        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
++    )?;
++    c.busy_timeout(Duration::ZERO)?;
++    let version: String = c.query_row(
++        "SELECT value FROM schema_metadata WHERE key='version'",
++        [],
++        |r| r.get(0),
++    )?;
++    if version != "5" {
++        return Err(GitAiError::Generic("unsupported metrics version".into()));
++    }
++    let progress = batch(&mut c, mode, now, after)?;
++    if mode == Direction::Restore
++        && progress.after == after
++        && c.query_row(
++            "SELECT EXISTS(SELECT 1 FROM metrics WHERE typeof(event_json)='blob')",
++            [],
++            |r| r.get::<_, bool>(0),
++        )?
++    {
++        return Err(GitAiError::Generic(
++            "compressed rows remain, do not downgrade".into(),
++        ));
++    }
++    Ok(progress)
++}
++
++fn is_contention(err: &GitAiError) -> bool {
++    matches!(err,GitAiError::SqliteError(rusqlite::Error::SqliteFailure(e,_))
++       if matches!(e.code,rusqlite::ffi::ErrorCode::DatabaseBusy|rusqlite::ffi::ErrorCode::DatabaseLocked))
++}
++
++// Yield to the existing writer. Do not sleep with a connection, lease or
++// transaction open, and do not advance the cursor on a failed attempt.
++async fn step_with_retry(
++    path: &Path,
++    mode: Direction,
++    now: u64,
++    after: i64,
++) -> Result<Progress, GitAiError> {
++    let mut backoff = [250, 500, 1000, 2000].into_iter();
++    loop {
++        let file = path.to_owned();
++        let result = tokio::task::spawn_blocking(move || step(&file, mode, now, after))
++            .await
++            .map_err(|_| GitAiError::Generic("storage worker stopped".into()))?;
++        match result {
++            Err(ref error) if is_contention(error) => {
++                let Some(delay) = backoff.next() else {
++                    return result;
++                };
++                tokio::time::sleep(Duration::from_millis(delay)).await;
++            }
++            _ => return result,
++        }
++    }
++}
++
++pub(crate) fn spawn(runtime: &tokio::runtime::Runtime) {
++    let mode = match std::env::var("TAC_GIT_AI_SESSION_STORAGE").as_deref() {
++        Ok("compress") => Direction::Compress,
++        Ok("restore") => Direction::Restore,
++        _ => return,
++    };
++    let Ok(path) = super::db::MetricsDatabase::database_path() else {
++        return;
++    };
++    runtime.spawn(async move {
++        let mut after = 0;
++        let mut changed = 0;
++        let now = crate::enterprise_metrics::now();
++        loop {
++            tokio::time::sleep(Duration::from_secs(3)).await;
++            match step_with_retry(&path, mode, now, after).await {
++                Ok(progress) if progress.after == after => {
++                    eprintln!("Git AI storage pass finished, {changed} rows changed");
++                    break;
++                }
++                Ok(progress) => {
++                    after = progress.after;
++                    changed += progress.changed;
++                }
++                Err(error) => {
++                    let reason = if is_contention(&error) {
++                        "database busy"
++                    } else {
++                        "check disk, format and integrity"
++                    };
++                    eprintln!("Git AI storage pass stopped ({reason}), verify before retrying");
++                    break;
++                }
++            }
++        }
++    });
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::metrics::db::MetricsDatabase;
++
++    #[test]
++    fn storage_guard_bad_blob_stops_compression_before_later_updates() {
++        let (mut db, _dir) = MetricsDatabase::new_temp_for_tests().unwrap();
++        let now = crate::enterprise_metrics::now();
++        db.insert_events(&[text(now - 900000, 4096), text(now - 900000, 4096)])
++            .unwrap();
++        let c = db.enterprise_connection();
++        c.execute("UPDATE metrics SET event_json=zeroblob(64) WHERE id=1", [])
++            .unwrap();
++        assert!(batch(c, Direction::Compress, now, 0).is_err());
++        assert_eq!(blobs(c), 1);
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn storage_migration_retries_busy_writer_at_same_cursor() {
++        let (mut db, dir) = MetricsDatabase::new_temp_for_tests().unwrap();
++        let now = crate::enterprise_metrics::now();
++        db.insert_events(&[text(now - 900000, 4096)]).unwrap();
++        let c = db.enterprise_connection();
++        c.execute_batch("BEGIN IMMEDIATE").unwrap();
++        let path = dir.path().join("metrics.db");
++        let err = step(&path, Direction::Compress, now, 0).err().unwrap();
++        assert!(is_contention(&err));
++        let writer = async {
++            tokio::time::sleep(Duration::from_millis(120)).await;
++            c.execute_batch("ROLLBACK").unwrap();
++        };
++        let (result, ()) =
++            tokio::join!(step_with_retry(&path, Direction::Compress, now, 0), writer);
++        let progress = result.unwrap();
++        assert_eq!((progress.after, progress.changed), (1, 1));
++        assert_eq!(blobs(c), 1);
++    }
++    fn text(ts: u64, n: usize) -> String {
++        let mut raw = format!(r#"{{"e":5,"t":{ts},"a":{{}},"v":{{"0":"x"}}}}"#);
++        raw.push_str(&" ".repeat(n - raw.len()));
++        raw
++    }
++    fn blobs(c: &Connection) -> usize {
++        c.query_row(
++            "SELECT count(*) FROM metrics WHERE typeof(event_json)='blob'",
++            [],
++            |r| r.get(0),
++        )
++        .unwrap()
++    }
++    #[test]
++    fn storage_migration_boundaries_replay_and_reversal() {
++        let (mut db, _dir) = MetricsDatabase::new_temp_for_tests().unwrap();
++        let now = crate::enterprise_metrics::now();
++        let boundary = now - 7 * 86400;
++        let old = text(boundary - 1, 4096);
++        let mut events = vec![old.clone(); 101];
++        events.extend([
++            text(boundary, 4096),
++            text(boundary - 1, 4095),
++            text(boundary - 1, 4096),
++            old.replace("\"e\":5", "\"e\":4"),
++        ]);
++        db.insert_events(&events).unwrap();
++        let c = db.enterprise_connection();
++        c.execute_batch(
++            "UPDATE metrics SET processing_started_at=100 WHERE id=104;
++            UPDATE metrics SET attempts=2,next_retry_at=345 WHERE id=1;",
++        )
++        .unwrap();
++        let first = batch(c, Direction::Compress, now, 0).unwrap();
++        assert_eq!(first.changed, 100);
++        assert_eq!(blobs(c), 100);
++        // Restart a pass from zero. Skipping already encoded rows must be safe.
++        run_all(c, Direction::Compress, now).unwrap();
++        assert_eq!(blobs(c), 101);
++        let state: (u32, u64) = c
++            .query_row(
++                "SELECT attempts,next_retry_at FROM metrics WHERE id=1",
++                [],
++                |r| Ok((r.get(0)?, r.get(1)?)),
++            )
++            .unwrap();
++        assert_eq!(state, (2, 345));
++        run_all(c, Direction::Restore, now).unwrap();
++        assert_eq!(blobs(c), 0);
++        let restored: Vec<String> = c
++            .prepare("SELECT event_json FROM metrics ORDER BY id")
++            .unwrap()
++            .query_map([], |r| r.get(0))
++            .unwrap()
++            .collect::<Result<_, _>>()
++            .unwrap();
++        assert_eq!(restored, events);
++        assert!(worthwhile(5000, 4000));
++        assert!(!worthwhile(5000, 4001));
++        assert!(!has_headroom(1024, 0));
++        assert!(!has_headroom(u64::MAX, 256 * 1024 * 1024));
++    }
++    #[test]
++    fn storage_migration_rollback_on_busy_or_change() {
++        let (mut db, _dir) = MetricsDatabase::new_temp_for_tests().unwrap();
++        let now = crate::enterprise_metrics::now();
++        db.insert_events(&[text(now - 900000, 4096), text(now - 900000, 4096)])
++            .unwrap();
++        let c = db.enterprise_connection();
++        c.busy_timeout(std::time::Duration::ZERO).unwrap();
++        let writer = Connection::open(c.path().unwrap()).unwrap();
++        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
++        assert!(batch(c, Direction::Compress, now, 0).is_err());
++        writer.execute_batch("ROLLBACK").unwrap();
++        assert_eq!(blobs(c), 0);
++        let pending = prepare(c, Direction::Compress, now, 0).unwrap();
++        writer
++            .execute_batch(
++                "UPDATE metrics SET event_json='changed' WHERE id=1;
++            UPDATE metrics SET processing_started_at=1 WHERE id=2",
++            )
++            .unwrap();
++        assert_eq!(commit(c, pending).unwrap().changed, 0);
++        assert_eq!(blobs(c), 0);
++    }
++    // Resource-heavy acceptance test. Run serially on an idle machine.
++    #[cfg(unix)]
++    #[test]
++    #[ignore = "isolated 144 MiB migration benchmark"]
++    fn storage_migration_benchmark() {
++        use std::time::Instant;
++        fn sizes(path: &Path) -> [u64; 3] {
++            ["", "-wal", "-shm"]
++                .map(|s| std::fs::metadata(format!("{}{s}", path.display())).map_or(0, |m| m.len()))
++        }
++        fn measure(db: &mut MetricsDatabase, now: u64) -> (u128, u128) {
++            let mut reads = Vec::new();
++            let mut writes = Vec::new();
++            for _ in 0..60 {
++                let start = Instant::now();
++                let count = db
++                    .get_metric_history((now - 604800) as u32, None, &[5])
++                    .unwrap()
++                    .len();
++                reads.push(start.elapsed().as_micros());
++                assert_eq!(count, 400);
++                let event = text(now - 9 * 86400, 1024);
++                let start = Instant::now();
++                db.insert_events(&[event]).unwrap();
++                writes.push(start.elapsed().as_micros());
++            }
++            reads.sort_unstable();
++            writes.sort_unstable();
++            (reads[56], writes[56])
++        }
++        fn pass(db: &mut MetricsDatabase, path: &Path, mode: Direction, now: u64) {
++            let mut cursor = 0;
++            let mut peak = 0;
++            let start = Instant::now();
++            loop {
++                let p = step(path, mode, now, cursor).unwrap();
++                peak = peak.max(sizes(path).iter().sum::<u64>());
++                if cursor == p.after {
++                    break;
++                }
++                cursor = p.after;
++            }
++            println!(
++                "pass_ms={} peak_bytes={} files={:?} compressed={}",
++                start.elapsed().as_millis(),
++                peak,
++                sizes(path),
++                blobs(db.enterprise_connection())
++            );
++        }
++        let (mut db, dir) = MetricsDatabase::new_temp_for_tests().unwrap();
++        let path = dir.path().join("metrics.db");
++        let now = crate::enterprise_metrics::now();
++        let old = text(now - 10 * 86400, 65536);
++        for _ in 0..36 {
++            db.insert_events(&vec![old.clone(); 64]).unwrap();
++        }
++        db.insert_events(&vec![text(now - 100, 1024); 400]).unwrap();
++        db.enterprise_connection()
++            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
++            .unwrap();
++        drop(db);
++        let control = dir.path().join("control.db");
++        std::fs::copy(&path, &control).unwrap();
++        let mut db = MetricsDatabase::open_at_path(&path).unwrap();
++        println!("before={:?}", sizes(&path));
++        pass(&mut db, &path, Direction::Compress, now);
++        assert_eq!(blobs(db.enterprise_connection()), 2304);
++        pass(&mut db, &path, Direction::Restore, now);
++        assert_eq!(blobs(db.enterprise_connection()), 0);
++        assert_eq!(
++            db.enterprise_connection()
++                .query_row(
++                    "SELECT count(*) FROM metrics WHERE event_json=?1",
++                    [old],
++                    |r| r.get::<_, usize>(0)
++                )
++                .unwrap(),
++            2304
++        );
++        pass(&mut db, &path, Direction::Compress, now);
++        let c = db.enterprise_connection();
++        let (free, pages): (u64, u64) = c
++            .query_row(
++                "SELECT freelist_count,page_count FROM pragma_freelist_count,pragma_page_count",
++                [],
++                |r| Ok((r.get(0)?, r.get(1)?)),
++            )
++            .unwrap();
++        assert!(free * 4096 >= 128 * 1024 * 1024 && free * 5 >= pages);
++        drop(db);
++        let c = Connection::open(&path).unwrap();
++        c.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE)")
++            .unwrap();
++        assert_eq!(
++            c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
++                .unwrap(),
++            "ok"
++        );
++        drop(c);
++        println!("after={:?}", sizes(&path));
++        let mut db = MetricsDatabase::open_at_path(&path).unwrap();
++        let mut reference = MetricsDatabase::open_at_path(&control).unwrap();
++        let mut series = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
++        for i in 0..6 {
++            let (a, b) = if i % 2 == 0 {
++                (measure(&mut reference, now), measure(&mut db, now))
++            } else {
++                let b = measure(&mut db, now);
++                (measure(&mut reference, now), b)
++            };
++            if i != 0 {
++                for (v, val) in series.iter_mut().zip([a.0, a.1, b.0, b.1]) {
++                    v.push(val)
++                }
++            }
++        }
++        println!(
++            "median_p95_us [read,write,read_after,write_after]={:?}",
++            series.map(|mut s| {
++                s.sort_unstable();
++                s[2]
++            })
++        );
++        assert!(sizes(&path).iter().sum::<u64>() < sizes(&control).iter().sum::<u64>());
++    }
++}

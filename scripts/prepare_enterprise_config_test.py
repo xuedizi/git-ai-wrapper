@@ -28,6 +28,19 @@ class PublisherConfigTests(unittest.TestCase):
                                   'token':'fixture-secret', 'ack':{'mode':'unconfirmed'},
                                   'event_types':['checkpoint','commit']}]}
 
+    def test_identity_filter_requires_boolean(self):
+        for flag, valid in [(True, True), (False, True), ("true", False)]:
+            result, _ = self.run_prepare(self.fixture() | {"filter_missing_identity": flag}, "v1.7.0-tac.v0.2.0")
+            self.assertEqual(result.returncode == 0, valid)
+
+    def test_cleanup_requires_explicit_filter_for_writes(self):
+        for mode, enable, valid in [("off", False, True), ("preview", False, True),
+                                    ("apply", False, False), ("apply", True, True),
+                                    ("unknown", True, False)]:
+            cfg = self.fixture() | {"filter_missing_identity": enable, "identity_cleanup": mode}
+            result, _ = self.run_prepare(cfg, "v1.7.0-tac.v0.2.0")
+            self.assertEqual(result.returncode == 0, valid)
+
     def test_development_has_no_upload_configuration(self):
         result, output = self.run_prepare()
         self.assertEqual(result.returncode, 0, result.stderr)
