@@ -247,10 +247,10 @@ index e15fc220b..3872b3079 100644
      telemetry_runtime.spawn(metrics_persist_loop(metrics_persist_rx));
 diff --git a/src/enterprise_metrics/config.rs b/src/enterprise_metrics/config.rs
 new file mode 100644
-index 000000000..62aa7f73a
+index 000000000..10a00eb46
 --- /dev/null
 +++ b/src/enterprise_metrics/config.rs
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,252 @@
 +//! Enterprise settings are independent of upstream cloud authentication.
 +use serde::{Deserialize, Serialize};
 +use serde_json::Value;
@@ -274,6 +274,10 @@ index 000000000..62aa7f73a
 +    pub commit_reserved_bytes: u64,
 +    #[serde(default = "retention_secs")]
 +    pub retention_secs: u64,
++    #[serde(default, skip_serializing)]
++    pub filter_missing_identity: bool,
++    #[serde(default, skip_serializing)]
++    pub identity_cleanup: IdentityCleanup,
 +}
 +fn max_bytes() -> u64 {
 +    100 * 1024 * 1024
@@ -346,6 +350,9 @@ index 000000000..62aa7f73a
 +}
 +impl Settings {
 +    pub fn validate(&self) -> Result<(), String> {
++        if self.identity_cleanup == IdentityCleanup::Apply && !self.filter_missing_identity {
++            return Err("identity cleanup requires filtering".into());
++        }
 +        if self.organization_id.is_empty()
 +            || self.organization_id.len() > 256
 +            || self.client_version.len() > 128
@@ -487,6 +494,15 @@ index 000000000..62aa7f73a
 +        .write()
 +        .expect("error lock") = error;
 +}
++
++#[derive(Default, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum IdentityCleanup {
++    #[default]
++    Off,
++    Preview,
++    Apply,
++}
 diff --git a/src/enterprise_metrics/domain.rs b/src/enterprise_metrics/domain.rs
 new file mode 100644
 index 000000000..7dba7f728
@@ -570,14 +586,16 @@ index 000000000..597f1c3e3
 +pub const WRAPPER_VERSION: &str = "development";
 diff --git a/src/enterprise_metrics/identity.rs b/src/enterprise_metrics/identity.rs
 new file mode 100644
-index 000000000..c84d01398
+index 000000000..2da74b7a9
 --- /dev/null
 +++ b/src/enterprise_metrics/identity.rs
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,140 @@
 +//! Repository identity is captured once per metric batch, outside trace ingestion.
 +//! Never resolve mutable repository state while projecting or retrying a delivery.
 +use crate::{git::repository::Repository, metrics::EventAttributes};
 +use std::collections::{BTreeMap, HashMap};
++const EMPTY: &str = "tac_enterprise_snapshot_empty";
++const UNAVAILABLE: &str = "tac_enterprise_snapshot_unavailable";
 +const USER: &str = "tac_enterprise_user_email";
 +const REPO: &str = "tac_enterprise_repo_url";
 +
@@ -589,6 +607,8 @@ index 000000000..c84d01398
 +        .and_then(|v| serde_json::from_str(v).ok())
 +        .unwrap_or_default();
 +    // Reserved fields cannot be supplied by a user custom-attributes override.
++    extra.remove(EMPTY);
++    extra.remove(UNAVAILABLE);
 +    extra.remove(USER);
 +    extra.remove(REPO);
 +    if let Ok(config) = repo.enterprise_config_snapshot() {
@@ -623,6 +643,13 @@ index 000000000..c84d01398
 +        {
 +            extra.insert(REPO.into(), url);
 +        }
++        // An older unmarked empty map may also mean that the snapshot read failed.
++        if !extra.contains_key(USER) && !extra.contains_key(REPO) {
++            extra.insert(EMPTY.into(), "1".into());
++        }
++    } else {
++        // A read failure is not evidence of an unconfigured repository.
++        extra.insert(UNAVAILABLE.into(), "1".into());
 +    }
 +    attrs.custom_attributes_map(&extra)
 +}
@@ -664,6 +691,44 @@ index 000000000..c84d01398
 +        normalized.set_port(Some(port)).ok()?;
 +    }
 +    Some(normalized.to_string())
++}
++
++#[derive(Default)]
++pub(super) struct IdentityDecision {
++    pub user: Option<String>,
++    pub repo: Option<String>,
++    // None covers both complete and indeterminate snapshots. Neither is discarded.
++    pub missing: Option<&'static str>,
++}
++
++pub(super) fn classify_identity(raw: &crate::metrics::MetricEvent) -> IdentityDecision {
++    use crate::metrics::attrs::attr_pos;
++    let key = attr_pos::CUSTOM_ATTRIBUTES.to_string();
++    let extra: HashMap<String, String> = match raw.attrs.get(&key) {
++        None => HashMap::new(),
++        Some(value) => match value.as_str().and_then(|s| serde_json::from_str(s).ok()) {
++            Some(map) => map,
++            None => return IdentityDecision::default(),
++        },
++    };
++    let user = extra.get(USER).filter(|s| !s.trim().is_empty()).cloned();
++    let repo = extra.get(REPO).and_then(|s| normalize_url(s));
++    let missing = if extra.contains_key(UNAVAILABLE) || (extra.contains_key(REPO) && repo.is_none())
++    {
++        None
++    } else {
++        match (user.is_none(), repo.is_none()) {
++            (true, true) if extra.get(EMPTY).is_some_and(|v| v == "1") => Some("missing_both"),
++            (true, false) => Some("missing_email"),
++            (false, true) => Some("missing_repo"),
++            _ => None,
++        }
++    };
++    IdentityDecision {
++        user,
++        repo,
++        missing,
++    }
 +}
 diff --git a/src/enterprise_metrics/mod.rs b/src/enterprise_metrics/mod.rs
 new file mode 100644
@@ -1024,17 +1089,17 @@ index 000000000..addc7cbdc
 +}
 diff --git a/src/enterprise_metrics/store.rs b/src/enterprise_metrics/store.rs
 new file mode 100644
-index 000000000..e5faef3fa
+index 000000000..1c41e2c85
 --- /dev/null
 +++ b/src/enterprise_metrics/store.rs
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,467 @@
 +//! SQLite-owned inbox/outbox. No network or filesystem calls inside transactions.
 +use super::{
 +    config::{Destination, Settings},
 +    projection::{ProjectionError, project},
 +    sink::Outcome,
 +};
-+use crate::metrics::{EventAttributes, MetricEvent, PosEncoded};
++use crate::metrics::MetricEvent;
 +use rusqlite::{Connection, OptionalExtension, Transaction, params};
 +use serde_json::{Value, json};
 +
@@ -1111,7 +1176,23 @@ index 000000000..e5faef3fa
 +    {
 +        return Ok(());
 +    }
++    let raw: String = tx.query_row(
++        "SELECT event_json FROM metrics WHERE id=?1",
++        [source_id],
++        |r| r.get(0),
++    )?;
++    let decision = serde_json::from_str::<MetricEvent>(&raw)
++        .ok()
++        .filter(|e| e.event_id == kind)
++        .map(|e| super::identity::classify_identity(&e))
++        .unwrap_or_default();
++    let (user, repo) = (decision.user, decision.repo);
 +    let kind = if kind == 1 { "commit" } else { "checkpoint" };
++    if cfg.filter_missing_identity
++        && let Some(reason) = decision.missing
++    {
++        return loss(tx, kind, reason, now);
++    }
 +    let destinations = serde_json::to_string(&cfg.destinations)?;
 +    let bytes = source_bytes as u64 + destinations.len() as u64 + 4096;
 +    let used: u64 = tx.query_row("SELECT bytes FROM enterprise_usage WHERE id=1", [], |r| {
@@ -1126,16 +1207,6 @@ index 000000000..e5faef3fa
 +        loss(tx, kind, "capacity", now)?;
 +        return Ok(());
 +    }
-+    let raw: String = tx.query_row(
-+        "SELECT event_json FROM metrics WHERE id=?1",
-+        [source_id],
-+        |r| r.get(0),
-+    )?;
-+    let attrs = serde_json::from_str::<MetricEvent>(&raw)
-+        .ok()
-+        .map(|e| EventAttributes::from_sparse(&e.attrs))
-+        .unwrap_or_default();
-+    let (user, repo) = super::identity::from_attrs(&attrs);
 +    let event_id = crate::uuid::generate_v4();
 +    // The UUID is written once with the source row; replay uses the unique source_id.
 +    tx.execute("INSERT INTO enterprise_inbox(source_id,event_id,kind,org,identity_binding,client_version,destinations,created_at,expires_at,bytes,frozen_user,frozen_repo) VALUES(?1,?12,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
@@ -1312,7 +1383,8 @@ index 000000000..e5faef3fa
 +    conn.execute("DELETE FROM enterprise_type_blocks", [])?;
 +    let count=conn.execute("UPDATE enterprise_deliveries SET state='pending',next_retry_at=0,error=NULL WHERE state IN ('pending','auth_blocked','target_blocked','protocol_blocked')",[])?;
 +    conn.execute(
-+        "UPDATE enterprise_inbox SET error=NULL,next_project_at=0 WHERE state='waiting'",
++        "UPDATE enterprise_inbox SET error=CASE WHEN error='waiting_identity' THEN error END,
++         next_project_at=0 WHERE state='waiting'",
 +        [],
 +    )?;
 +    Ok(count)
@@ -1388,12 +1460,112 @@ index 000000000..e5faef3fa
 +        json!({"inbox":inbox,"deliveries":delivery,"losses":losses,"reserved_bytes_used":bytes,"type_blocks":blocks,"checkpoint_measurements":measurements}),
 +    )
 +}
++
++#[derive(Debug, Default, Clone, serde::Serialize)]
++pub(super) struct CleanupReport {
++    pub after_id: i64,
++    pub scanned: usize,
++    pub excluded: usize,
++    pub reasons: std::collections::BTreeMap<&'static str, usize>,
++    pub bytes: u64,
++}
++
++pub(super) fn cleanup_identity_batch(
++    conn: &mut Connection,
++    cfg: &Settings,
++    now: u64,
++    after_id: i64,
++    dry_run: bool,
++) -> Result<CleanupReport> {
++    use rusqlite::TransactionBehavior;
++    if !dry_run
++        && !(cfg.enabled
++            && cfg.filter_missing_identity
++            && cfg.identity_cleanup == super::config::IdentityCleanup::Apply)
++    {
++        return Err(crate::error::GitAiError::Generic(
++            "identity cleanup disabled".into(),
++        ));
++    }
++    let tx = conn.transaction_with_behavior(if dry_run {
++        TransactionBehavior::Deferred
++    } else {
++        TransactionBehavior::Immediate
++    })?;
++    let mut report = CleanupReport {
++        after_id,
++        ..Default::default()
++    };
++    let mut removals = Vec::new();
++    {
++        let mut stmt = tx.prepare(
++            "SELECT i.source_id,i.kind,i.bytes,i.frozen_user,i.frozen_repo,m.event_json,
++                  i.identity_binding=?3 AND i.expires_at>?4
++                  AND NOT EXISTS(SELECT 1 FROM enterprise_events WHERE event_id=i.event_id)
++                  AND NOT EXISTS(SELECT 1 FROM enterprise_deliveries WHERE event_id=i.event_id)
++            FROM enterprise_inbox i LEFT JOIN metrics m ON m.id=i.source_id
++            WHERE i.state='waiting' AND i.org=?1 AND i.source_id>?2 AND i.error='waiting_identity'
++            ORDER BY i.source_id LIMIT 100",
++        )?;
++        let mut rows = stmt.query(params![
++            cfg.organization_id,
++            after_id,
++            cfg.identity_binding(),
++            now
++        ])?;
++        while let Some(row) = rows.next()? {
++            report.after_id = row.get(0)?;
++            report.scanned += 1;
++            let kind: String = row.get(1)?;
++            let Some(raw) = row
++                .get_ref(5)?
++                .as_str()
++                .ok()
++                .and_then(|s| serde_json::from_str::<MetricEvent>(s).ok())
++            else {
++                continue;
++            };
++            if !row.get::<_, bool>(6)?
++                || !matches!(
++                    (kind.as_str(), raw.event_id),
++                    ("commit", 1) | ("checkpoint", 4)
++                )
++            {
++                continue;
++            }
++            let decision = super::identity::classify_identity(&raw);
++            let Some(reason) = decision.missing else {
++                continue;
++            };
++            if decision.user != row.get::<_, Option<String>>(3)?
++                || decision.repo != row.get::<_, Option<String>>(4)?
++            {
++                continue;
++            }
++            report.bytes += row.get::<_, u64>(2)?;
++            *report.reasons.entry(reason).or_default() += 1;
++            removals.push((report.after_id, kind, reason));
++        }
++    }
++    report.excluded = report.scanned - removals.len();
++    if !dry_run {
++        let mut delete = tx.prepare_cached("DELETE FROM enterprise_inbox WHERE source_id=?1")?;
++        for (id, kind, reason) in removals {
++            if delete.execute([id])? != 1 {
++                return Err(rusqlite::Error::QueryReturnedNoRows.into());
++            }
++            loss(&tx, &kind, reason, now)?;
++        }
++    }
++    tx.commit()?;
++    Ok(report)
++}
 diff --git a/src/enterprise_metrics/tests.rs b/src/enterprise_metrics/tests.rs
 new file mode 100644
-index 000000000..67d32ff1f
+index 000000000..4a8480363
 --- /dev/null
 +++ b/src/enterprise_metrics/tests.rs
-@@ -0,0 +1,775 @@
+@@ -0,0 +1,931 @@
 +use super::*;
 +use crate::metrics::PosEncoded;
 +use crate::metrics::{CheckpointValues, CommittedValues, EventAttributes, MetricEvent};
@@ -1598,6 +1770,16 @@ index 000000000..67d32ff1f
 +            now + 121
 +        )
 +        .unwrap()
++    );
++    assert_eq!(
++        db.enterprise_connection()
++            .query_row(
++                "SELECT count(*) FROM metrics WHERE delivered_ts IS NULL",
++                [],
++                |r| r.get::<_, i64>(0)
++            )
++            .unwrap(),
++        2
 +    );
 +}
 +#[test]
@@ -2169,6 +2351,152 @@ index 000000000..67d32ff1f
 +        Some("https://alias.company.test/team/repo")
 +    );
 +}
++
++fn identity_fixture(extra: &str) -> String {
++    let mut event = checkpoint("ai_agent");
++    event.attrs = EventAttributes::new().custom_attributes(extra).to_sparse();
++    serde_json::to_string(&event).unwrap()
++}
++#[test]
++fn identity_filter_preserves_local_rows_and_classifies_before_capacity() {
++    let (mut db, _dir) = crate::metrics::db::MetricsDatabase::new_temp_for_tests().unwrap();
++    let mut cfg = config();
++    let inputs = [
++        identity_fixture(r#"{"tac_enterprise_repo_url":"https://example.test/team/r"}"#),
++        identity_fixture(r#"{"tac_enterprise_user_email":"a@example.test"}"#),
++        identity_fixture(r#"{"tac_enterprise_snapshot_empty":"1"}"#),
++        identity_fixture("{"),
++        identity_fixture(r#"{"tac_enterprise_user_email":true}"#),
++        identity_fixture(r#"{"tac_enterprise_repo_url":"broken"}"#),
++        serde_json::to_string(&checkpoint("ai_agent")).unwrap(),
++    ];
++    let ids = db.insert_events(&inputs).unwrap();
++    let conn = db.enterprise_connection();
++    let tx = conn.transaction().unwrap();
++    cfg.filter_missing_identity = true;
++    cfg.max_bytes = cfg.commit_reserved_bytes;
++    for id in &ids[..3] {
++        store::capture(&tx, *id, 4, 100, &cfg, 100).unwrap();
++    }
++    cfg.max_bytes = 100 * 1024 * 1024;
++    for id in &ids[3..] {
++        store::capture(&tx, *id, 4, 100, &cfg, 100).unwrap();
++    }
++    tx.commit().unwrap();
++    let count = |q| conn.query_row::<u64, _, _>(q, [], |r| r.get(0)).unwrap();
++    assert_eq!(count("SELECT count(*) FROM metrics"), 7);
++    assert_eq!(count("SELECT count(*) FROM enterprise_inbox"), 4);
++    assert_eq!(
++        count(
++            "SELECT count(*) FROM enterprise_loss WHERE reason IN ('missing_email','missing_repo','missing_both') AND count=1"
++        ),
++        3
++    );
++    assert_eq!(
++        count("SELECT count(*) FROM enterprise_loss WHERE reason='capacity'"),
++        0
++    );
++    store::project_pending(conn, &cfg, 101).unwrap();
++    assert_eq!(
++        conn.query_row("SELECT count(*) FROM enterprise_events", [], |r| r
++            .get::<_, i64>(0))
++            .unwrap(),
++        1
++    );
++}
++
++#[test]
++fn identity_cleanup_is_bounded_atomic_and_conservative() {
++    let (mut db, _dir) = crate::metrics::db::MetricsDatabase::new_temp_for_tests().unwrap();
++    let mut cfg = config();
++    let ids = db
++        .insert_events(&vec![
++            identity_fixture(
++                r#"{"tac_enterprise_snapshot_empty":"1"}"#
++            );
++            208
++        ])
++        .unwrap();
++    let c = db.enterprise_connection();
++    let tx = c.transaction().unwrap();
++    for id in ids {
++        store::capture(&tx, id, 4, 100, &cfg, 100).unwrap();
++    }
++    tx.execute_batch("UPDATE enterprise_inbox SET error='waiting_identity';
++        UPDATE enterprise_inbox SET expires_at=101 WHERE source_id=202;
++        UPDATE enterprise_inbox SET identity_binding='old' WHERE source_id=203;
++        UPDATE enterprise_inbox SET frozen_user='other' WHERE source_id=204;
++        DELETE FROM metrics WHERE id=205;
++        INSERT INTO enterprise_events SELECT event_id,kind,org,'{}',created_at FROM enterprise_inbox WHERE source_id=206;
++        INSERT INTO enterprise_deliveries(event_id,destination_id,binding,state) SELECT event_id,'dest','bind','delivered' FROM enterprise_inbox WHERE source_id=207;
++        UPDATE metrics SET event_json='broken' WHERE id=208;
++        CREATE TEMP TABLE backup AS SELECT * FROM enterprise_inbox WHERE source_id=1;
++        CREATE TEMP TRIGGER fail_cleanup BEFORE DELETE ON enterprise_inbox WHEN old.source_id=2 BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
++    tx.commit().unwrap();
++    let preview = store::cleanup_identity_batch(c, &cfg, 102, 0, true).unwrap();
++    assert_eq!(preview.reasons["missing_both"], 100);
++    assert!(preview.bytes > 0);
++    assert!(store::cleanup_identity_batch(c, &cfg, 102, 0, false).is_err());
++    cfg.filter_missing_identity = true;
++    cfg.identity_cleanup = config::IdentityCleanup::Apply;
++    assert!(store::cleanup_identity_batch(c, &cfg, 102, 0, false).is_err());
++    c.execute_batch("DROP TRIGGER fail_cleanup").unwrap();
++    let mut cursor = 0;
++    for n in [100, 100, 1] {
++        let report = store::cleanup_identity_batch(c, &cfg, 102, cursor, false).unwrap();
++        assert_eq!(report.reasons["missing_both"], n);
++        cursor = report.after_id;
++        // Credential rotation and manual retry must not hide the rest of this scan.
++        if cursor == 100 {
++            store::refresh_configuration(c, "before").unwrap();
++            store::refresh_configuration(c, "after").unwrap();
++            store::retry(c).unwrap();
++        }
++    }
++    let restart = store::cleanup_identity_batch(c, &cfg, 102, 0, false).unwrap();
++    assert!(restart.reasons.is_empty());
++    let check = |q| c.query_row::<i64, _, _>(q, [], |r| r.get(0)).unwrap();
++    assert_eq!(
++        check("SELECT count FROM enterprise_loss WHERE reason='missing_both'"),
++        201
++    );
++    assert_eq!(check("SELECT count(*) FROM metrics"), 207);
++    assert_eq!(check("SELECT count(*) FROM enterprise_inbox"), 7);
++    assert_eq!(
++        check("SELECT bytes-(SELECT sum(bytes) FROM enterprise_inbox) FROM enterprise_usage"),
++        0
++    );
++    c.execute_batch("BEGIN; INSERT INTO enterprise_inbox SELECT * FROM backup WHERE expires_at>102; UPDATE enterprise_loss SET count=count-1 WHERE reason='missing_both'; COMMIT;").unwrap();
++    assert_eq!(
++        check("SELECT count(*) FROM enterprise_deliveries WHERE state='delivered'"),
++        1
++    );
++    assert_eq!(
++        check("SELECT count FROM enterprise_loss WHERE reason='missing_both'"),
++        200
++    );
++    assert_eq!(
++        check("SELECT bytes-(SELECT sum(bytes) FROM enterprise_inbox) FROM enterprise_usage"),
++        0
++    );
++}
++
++#[test]
++fn storage_guard_legacy_absence_cannot_prove_double_missing() {
++    for extra in [
++        None,
++        Some("{}"),
++        Some(r#"{"tac_commit_parent_count":"1"}"#),
++        Some(r#"{"tac_enterprise_snapshot_unavailable":"1"}"#),
++    ] {
++        let mut raw = checkpoint("ai_agent");
++        raw.attrs = match extra {
++            None => EventAttributes::new().to_sparse(),
++            Some(v) => EventAttributes::new().custom_attributes(v).to_sparse(),
++        };
++        assert_eq!(identity::classify_identity(&raw).missing, None);
++    }
++}
 diff --git a/src/enterprise_metrics/transport.rs b/src/enterprise_metrics/transport.rs
 new file mode 100644
 index 000000000..7bbd1a265
@@ -2299,10 +2627,10 @@ index 000000000..7bbd1a265
 +}
 diff --git a/src/enterprise_metrics/worker.rs b/src/enterprise_metrics/worker.rs
 new file mode 100644
-index 000000000..6b95e7130
+index 000000000..3067dcd8f
 --- /dev/null
 +++ b/src/enterprise_metrics/worker.rs
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,210 @@
 +use super::{
 +    config, now,
 +    sink::{Outcome, for_destination},
@@ -2325,9 +2653,47 @@ index 000000000..6b95e7130
 +}
 +#[derive(Default)]
 +struct State {
++    cleanup_key: Option<(String, String, config::IdentityCleanup, bool)>,
++    cleanup: store::CleanupReport,
++    cleanup_complete: bool,
 +    slots: HashMap<String, usize>,
 +    destination: usize,
 +    last_request: HashMap<String, Instant>,
++}
++static CLEANUP_STATUS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
++
++fn run_cleanup(state: &mut State, cfg: &config::Settings) -> store::Result<()> {
++    use config::IdentityCleanup;
++    let key = (
++        cfg.organization_id.clone(),
++        cfg.identity_binding(),
++        cfg.identity_cleanup,
++        cfg.filter_missing_identity,
++    );
++    if state.cleanup_key.as_ref() != Some(&key) {
++        state.cleanup_key = Some(key);
++        state.cleanup = Default::default();
++        state.cleanup_complete = false;
++        *CLEANUP_STATUS.lock().unwrap() = None;
++    }
++    if state.cleanup_complete || cfg.identity_cleanup == IdentityCleanup::Off {
++        return Ok(());
++    }
++    let preview = cfg.identity_cleanup == IdentityCleanup::Preview;
++    let batch =
++        with_db(|c| store::cleanup_identity_batch(c, cfg, now(), state.cleanup.after_id, preview))?;
++    state.cleanup_complete = batch.scanned < 100;
++    state.cleanup.after_id = batch.after_id;
++    state.cleanup.scanned += batch.scanned;
++    state.cleanup.excluded += batch.excluded;
++    state.cleanup.bytes += batch.bytes;
++    for (reason, count) in batch.reasons {
++        *state.cleanup.reasons.entry(reason).or_default() += count;
++    }
++    *CLEANUP_STATUS.lock().unwrap() = Some(
++        json!({"mode":cfg.identity_cleanup,"complete":state.cleanup_complete,"result":state.cleanup}),
++    );
++    Ok(())
 +}
 +/// All disk and HTTP work runs on the dedicated telemetry blocking pool.
 +pub fn spawn() {
@@ -2360,6 +2726,11 @@ index 000000000..6b95e7130
 +    let Some(cfg) = config::current() else {
 +        return Ok(());
 +    };
++    // A failed maintenance pass must not suppress normal delivery.
++    if run_cleanup(state, &cfg).is_err() {
++        *CLEANUP_STATUS.lock().unwrap() =
++            Some(json!({"mode":cfg.identity_cleanup,"error":"cleanup_failed"}));
++    }
 +    let credential_fingerprints: Vec<_> = cfg
 +        .destinations
 +        .iter()
@@ -2460,6 +2831,7 @@ index 000000000..6b95e7130
 +        }
 +    }
 +    let mut value = with_db(|conn| store::status(conn, now()))?;
++    value["identity_cleanup"] = json!(*CLEANUP_STATUS.lock().unwrap());
 +    value["enabled"] = json!(config::current().is_some());
 +    value["config_error"] = json!(config::last_error());
 +    value["worker_error"] = json!(*WORKER_ERROR.lock().expect("worker error lock"));
@@ -2470,7 +2842,7 @@ index 000000000..6b95e7130
 +    Ok(value)
 +}
 diff --git a/src/git/repository.rs b/src/git/repository.rs
-index 81c52da52..bbe1b7ffa 100644
+index 866069f1e..0492d620b 100644
 --- a/src/git/repository.rs
 +++ b/src/git/repository.rs
 @@ -1313,6 +1313,13 @@ impl Repository {
@@ -2621,7 +2993,7 @@ index 7c0da783a..9113579b2 100644
          Some("claude"),
 diff --git a/tests/integration/enterprise_metrics.rs b/tests/integration/enterprise_metrics.rs
 new file mode 100644
-index 000000000..061c032ce
+index 000000000..51b69ad4c
 --- /dev/null
 +++ b/tests/integration/enterprise_metrics.rs
 @@ -0,0 +1,123 @@
@@ -2639,7 +3011,7 @@ index 000000000..061c032ce
 +    let (_dir, db_path) = isolated_metrics_db_path();
 +    let config_dir = tempfile::tempdir().unwrap();
 +    let config_path = config_dir.path().join("enterprise.json");
-+    let cfg = json!({"enabled":true,"organization_id":"test-org",
++    let cfg = json!({"enabled":true,"filter_missing_identity":true,"organization_id":"test-org",
 +        "identity_secret":"integration-only-secret-long-enough",
 +        "destinations":[{"id":"test","endpoint":"https://example.invalid/upload","token":"integration-fixture-token",
 +            "ack":{"mode":"unconfirmed"},"event_types":["checkpoint","commit"]}]});
@@ -2749,10 +3121,10 @@ index 000000000..061c032ce
 +    }
 +}
 diff --git a/tests/integration/main.rs b/tests/integration/main.rs
-index af4b46d2c..1fd0d17b9 100644
+index f473893b3..5d8acdc10 100644
 --- a/tests/integration/main.rs
 +++ b/tests/integration/main.rs
-@@ -60,6 +60,7 @@ mod diff_ignore_binary;
+@@ -61,6 +61,7 @@ mod diff_ignore_binary;
  mod droid;
  mod e2big_post_filter;
  mod e2e_user_scenarios;

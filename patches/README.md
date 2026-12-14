@@ -51,3 +51,8 @@ Inactive diagnostic or recovery patches, if any, are documented in
   15 minutes after failure). `TCLI_AUTO_UPDATE=0` disables the trigger. Bundled GA
   does not download independent upstream updates; standalone GA is unchanged.
   The patch adds no maintenance protocol or persistent update state.
+
+- `metrics-storage.patch` runs after the enterprise inbox protection is
+  installed. Each local retention transaction scans at most 500 IDs, keeps
+  the original 365-day cutoff and persists the cursor and upper bound.
+  A telemetry worker resumes unfinished batches after a restart.

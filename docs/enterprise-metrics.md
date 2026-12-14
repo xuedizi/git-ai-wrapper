@@ -55,7 +55,7 @@ by the normal product initialization.
   outside Trace2 ingestion and per-file loops, using one config snapshot (including branch-conditional includes) and no
   new Git subprocess. The upload worker never reads current repository state.
 - Different repositories and later config changes produce their own snapshots;
-  pending events keep their original identity. Missing snapshots stay locally
+  pending events keep their original identity. By default, missing snapshots stay locally
   pending with `waiting_identity` until retention expires; adding config later
   does not rewrite historical evidence. New events use the corrected config.
 - Reserved enterprise custom attributes preserve the upstream author/URL fields.
@@ -132,6 +132,9 @@ creates a different destination binding. No historical backfill is provided.
 
 ## Durability and operations
 
+See the [storage policy](metrics-storage-policy.md) for local retention,
+optional identity filtering, and session compatibility.
+
 Source metrics and enterprise inbox references share a SQLite transaction.
 Projection writes the allowlisted event plus one delivery row per destination
 in a second transaction. Unprojected source rows are protected from normal
@@ -170,6 +173,35 @@ All network retries are at-least-once. The server still needs event-ID uniquenes
 commit business deduplication and revision rules; the client cannot implement
 server-side exactly-once or infer that a timed-out request was rejected.
 
+### Identity filtering (opt-in)
+
+Publisher settings accept an optional boolean `filter_missing_identity` (default
+false). With the default setting the queue keeps its original behavior. When
+enabled, a valid but incomplete identity snapshot is counted once per source
+insert in `losses` as `missing_email`, `missing_repo` or `missing_both`, before
+the capacity check. The local metric is preserved. Snapshot read failures,
+unrecognized formats and malformed metadata retain the normal queue path.
+Classifying both fields as missing requires an explicit empty-snapshot marker. Legacy rows
+without that evidence are excluded and age out normally. Manual retry and
+configuration changes preserve the identity reason while rescheduling work.
+These settings must be used only with compatible sidecars. Older publishers
+reject unknown fields. They do not change delivery bindings or reset retries.
+
+Use `identity_cleanup: "preview"` for a read-only scan of existing identity
+waiters. Read `identity_cleanup` in `tcli ga enterprise-telemetry status` after
+`complete` becomes true. Check excluded rows and the per-reason counts. Take
+a consistent SQLite backup before any migration. Setting `identity_cleanup`
+to `"apply"` requires `filter_missing_identity: true` and removes only matching
+unexpired inbox references with no projected event or delivery. The default
+is `"off"`. The worker checks at most 100 candidates per pass and reports
+totals for the current scan. Restarting the daemon starts
+a new scan. Disabling the option stops future batches and does not reconstruct
+removed references. For rollback, stop writers and reconcile the backup by
+original source and event IDs in an isolated copy. Retain newer events and
+ACKs, restore only unexpired confirmed removals with matching source rows,
+and reverse their corresponding counts in the same transaction. Never
+replace the live database with a stale snapshot.
+
 ## Validation and release
 
 The zero-configuration revision passed 2,424 library tests (one upstream ignored),
@@ -180,7 +212,7 @@ Rust 1.98 still reports the same 12 upstream diagnostics as before; allowing onl
 those six existing lint categories yields a passing all-targets check.
 
 
-The patch gate applies both patches to the exact upstream tag, runs the full
+The patch gate applies all active patches to the exact upstream tag, runs the full
 library suite and the real TestRepo checkpoint/commit and recovery identity integration tests. The HTTP
 adapter test uses a local mock server, not the production endpoint. Native
 release builds continue to cover the existing six-platform matrix.

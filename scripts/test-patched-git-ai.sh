@@ -38,6 +38,7 @@ expected_patch_names=(
 	"codebuddy-preset.patch"
 	"enterprise-metrics.patch"
 	"install-hooks-target.patch"
+	"metrics-storage.patch"
 	"tcli-auto-update.patch"
 )
 actual_patch_names=$(printf '%s\n' "${active_patch_names[@]}")

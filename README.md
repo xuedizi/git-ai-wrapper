@@ -14,7 +14,7 @@ For example, `v1.7.0-tac.v0.2.0` is built from
 
 ## Downstream scope
 
-The wrapper intentionally carries four active downstream patches:
+The wrapper intentionally carries five active downstream patches:
 
 - `codebuddy-preset.patch` adds first-class CodeBuddy and WorkBuddy support in the same patch. CodeBuddy's
   hook protocol is compatible with Claude Code, but its transcript stores the
@@ -38,6 +38,8 @@ The wrapper intentionally carries four active downstream patches:
   and the platform trust store, with a local HTTPS panic regression. See
   [enterprise telemetry setup](docs/enterprise-metrics.md).
 
+- `metrics-storage.patch` bounds and resumes local retention scans and supports
+  reading both plain and compressed sessions. See the [storage policy](docs/metrics-storage-policy.md).
 - `tcli-auto-update.patch` lets a TCLI-bundled daemon periodically invoke its paired
   `tcli self-update --auto`; standalone git-ai keeps its upstream update behavior.
 - `install-hooks-target.patch` adds `--target` to native hook installation. See
@@ -58,6 +60,7 @@ patches/GIT_AI_VERSION        upstream git-ai-project/git-ai tag
 patches/codebuddy-preset.patch
 patches/enterprise-metrics.patch
 patches/install-hooks-target.patch
+patches/metrics-storage.patch
 patches/tcli-auto-update.patch
 config/enterprise-metrics.release.json  fixed publisher settings (enabled by default)
 disabled-patches/             inactive source archives (none currently)
